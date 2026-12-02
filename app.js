@@ -287,6 +287,7 @@ const API = () => SERVER ? { img: '/poll-img/', text: '/poll-text/', gen: '/poll
   : { img: 'https://image.pollinations.ai/', text: 'https://text.pollinations.ai/', gen: 'https://gen.pollinations.ai/' };
 const offlineMsg = () => SERVER ? 'Laptop could not reach Pollinations (internet?)' : 'Could not reach Pollinations - check your internet';
 function charLook(c) {
+  if (c.desc && c.desc.trim()) return c.desc.trim().replace(/\s+/g, ' ').slice(0, 700);
   return [c.gender, c.build && c.build + ' build', c.hair && c.hair + ' hair', c.eyes && c.eyes + ' eyes',
     c.outfit && 'wearing ' + c.outfit, c.features, c.extra].filter(Boolean).join(', ');
 }
@@ -365,7 +366,7 @@ function parseJSON(t) {
   return JSON.parse(t.slice(a, b + 1));
 }
 function castText(proj) {
-  return proj.characters.map(c => `- ${c.name || 'Unnamed'}${c.role ? ' (' + c.role + ')' : ''}: ${[c.personality, charLook(c)].filter(Boolean).join('; ')}`).join('\n') || '- (no characters yet - invent fitting ones)';
+  return proj.characters.map(c => `- ${c.name || 'Unnamed'}${c.role ? ' (' + c.role + ')' : ''}: ${c.desc ? c.desc.trim() : [c.personality, charLook(c)].filter(Boolean).join('; ')}`).join('\n') || '- (no characters yet - invent fitting ones)';
 }
 
 /* jobs: panel id -> status text, so re-renders keep spinners */
@@ -745,34 +746,25 @@ Reply with ONLY this JSON and nothing else:
 VIEWS.character = async ({ id, cid }, tok) => {
   const p = getProj(id); if (!p) return back();
   const existing = cid && p.characters.find(c => c.id === cid);
-  const c = existing ? { ...existing } : { id: 'c_' + uid(), name: '', role: '', gender: '', build: '', hair: '', eyes: '', outfit: '', features: '', personality: '', extra: '', seed: rseed(), portrait: null };
-  const F = (k, label, ph, ta) => `<label class="f" for="ch-${k}">${label}</label>${ta ? `<textarea id="ch-${k}" data-k="${k}" placeholder="${esc(ph)}">${esc(c[k])}</textarea>` : `<input id="ch-${k}" type="text" data-k="${k}" value="${esc(c[k])}" placeholder="${esc(ph)}">`}`;
-  const roles = ['Hero', 'Heroine', 'Rival', 'Mentor', 'Villain', 'Sidekick', 'Love interest', 'Comic relief'];
+  const c = existing ? { ...existing } : { id: 'c_' + uid(), name: '', desc: '', seed: rseed(), portrait: null };
+  if (c.desc == null) c.desc = [charLook(c), c.personality].filter(Boolean).join('. ');
   frame(existing ? (c.name || 'Character') : 'New character', `
     <div class="row" style="align-items:flex-start;flex-wrap:nowrap"><img class="portrait" id="por" alt="Portrait" ${c.portrait ? '' : 'hidden'}><div class="portrait" id="porph" ${c.portrait ? 'hidden' : ''} style="display:grid;place-items:center;font-size:13px;text-align:center;padding:8px" >No portrait yet</div>
-      <div class="grow"><p class="small muted" style="margin-top:0">The look you write here is added to every panel this character is in. Draw a portrait to check it.</p>
-      <button class="btn wide" data-act="portrait" id="pbtn">${ICON.brush} Draw portrait</button></div></div>
-    ${F('name', 'Name', 'Kai Raijin')}
-    <label class="f">Role</label><div class="chips" id="roles">${roles.map(r => `<button type="button" class="chip" data-act="role" data-r="${r}" aria-pressed="${c.role === r}">${r}</button>`).join('')}</div>
-    <div class="sec"><h2>Look</h2></div>
-    ${F('gender', 'Body type / gender', 'young man, tall woman, old man…')}
-    ${F('build', 'Build', 'lean muscular, petite, heavyset…')}
-    ${F('hair', 'Hair', 'spiky silver, long black ponytail…')}
-    ${F('eyes', 'Eyes', 'sharp red, tired grey…')}
-    ${F('outfit', 'Outfit', 'black haori over white kimono, katana at hip')}
-    ${F('features', 'Stand-out features', 'scar over left eye, fox mask on head')}
-    ${F('extra', 'Extra art tags', 'glowing tattoos, earrings')}
-    <div class="card small" style="margin-top:14px"><b>AI sees:</b> <span id="look">${esc(charLook(c)) || '<span class="muted">(fill in the look above)</span>'}</span></div>
-    <div class="sec"><h2>Personality</h2></div>
-    ${F('personality', 'Personality and backstory <small>(for the story AI)</small>', 'Hot-headed but loyal. Lost his clan to demons.', true)}
+      <div class="grow"><p class="small muted" style="margin-top:0">Your description is added to every panel this character is in, so they look the same through the whole manga. Draw a portrait to check it.</p>
+      <button class="btn wide" data-act="portrait" id="pbtn">${ICON.brush} ${c.portrait ? 'Redraw portrait' : 'Draw portrait'}</button></div></div>
+    <label class="f" for="ch-name">Name</label><input id="ch-name" type="text" data-k="name" value="${esc(c.name)}" placeholder="Lucy">
+    <label class="f" for="ch-desc">Description <small>(looks first: hair, eyes, body, outfit, features - then personality)</small></label>
+    <textarea id="ch-desc" data-k="desc" style="min-height:220px" placeholder="Young adult woman, slim and athletic. Short uneven silver-gray bob with pastel rainbow tips, gray eyes with bold red eyeliner. Black netrunner bodysuit under a cropped white jacket, black boots. Pale skin, neural ports on her neck. Cool, quiet and guarded; a genius netrunner who dreams of going to the moon.">${esc(c.desc)}</textarea>
+    <p class="small muted" id="desc-count"></p>
     ${existing ? `<details class="adv"><summary>More</summary><button class="btn wide" data-act="delc">${ICON.trash} Delete character</button></details>` : ''}`,
     `<button class="btn red" data-act="savec">Save character</button>`);
   if (c.portrait) loadImg(c.portrait).then(x => { if (x && live(tok)) $('#por').src = x.src; });
-  MAIN.oninput = e => { const k = e.target.dataset.k; if (!k) return; c[k] = e.target.value; $('#look').textContent = charLook(c) || '(fill in the look above)'; };
-  ACT.role = t => { c.role = c.role === t.dataset.r ? '' : t.dataset.r; $$('#roles .chip').forEach(x => x.setAttribute('aria-pressed', x.dataset.r === c.role)); };
+  const count = () => { const n = c.desc.trim().length; $('#desc-count').textContent = n > 700 ? `${n} characters - only the first 700 are sent to the art AI, so put the look first.` : ''; };
+  MAIN.oninput = e => { const k = e.target.dataset.k; if (!k) return; c[k] = e.target.value; if (k === 'desc') count(); };
+  count();
   const commit = () => { const i = p.characters.findIndex(x => x.id === c.id); if (i < 0) p.characters.push(c); else p.characters[i] = c; save(p, true); };
   ACT.portrait = async t => {
-    if (!charLook(c)) return toast('Fill in the look first');
+    if (!charLook(c)) return toast('Write a description first');
     t.disabled = true; t.innerHTML = '<span class="spin"></span> Drawing…';
     try {
       const st = styleOf(p); const { w, h } = sizeFor(3 / 4);
