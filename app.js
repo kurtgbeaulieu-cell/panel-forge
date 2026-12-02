@@ -353,23 +353,33 @@ async function genText(prompt) {
     if (!r.ok) throw new Error(r.status === 502 ? 'Ollama is not running on the laptop' : 'Ollama error ' + await readError(r));
     return (await r.json()).response || '';
   }
-  // Pollinations keeps retiring text models (an old name answers 404), so try several before giving up.
-  const MODELS = ['openai-fast', 'openai', 'mistral'];
-  let r, last = '';
-  for (const model of MODELS) {
-    if (S.pollKey) {
-      try { r = await fetch(API().gen + 'v1/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + S.pollKey },
-        body: JSON.stringify({ model, messages: [{ role: 'user', content: prompt }] }) }); } catch (e) { throw new Error(offlineMsg()); }
-      if (r.ok) { const j = await r.json(); return j.choices?.[0]?.message?.content || ''; }
-    } else {
-      try { r = await fetch(API().text + encodeURIComponent(prompt) + '?model=' + model + '&private=true&referrer=panelforge'); } catch (e) { throw new Error(offlineMsg()); }
-      if (r.ok) return r.text();
-    }
+  // Pollinations moved text AI to gen.pollinations.ai with new model names (old ones answer 404).
+  // `model` may list up to four fallbacks. Without a key we also try the old free endpoint.
+  const MODEL = 'openai/gpt-5.4-nano,mistralai/mistral-small-4,deepseek/deepseek-v4-flash,google/gemini-3.5-flash-lite';
+  const messages = [{ role: 'user', content: prompt }];
+  const auth = S.pollKey ? { Authorization: 'Bearer ' + S.pollKey } : {};
+  const tries = [
+    async m => { const r = await fetch(API().gen + 'v1/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json', ...auth },
+      body: JSON.stringify(m ? { model: m, messages } : { messages }) }); return [r, r.ok ? ((await r.json()).choices?.[0]?.message?.content || '') : null]; },
+    async m => { const r = await fetch(API().gen + 'text', { method: 'POST', headers: { 'Content-Type': 'application/json', ...auth },
+      body: JSON.stringify(m ? { model: m, messages } : { messages }) }); return [r, r.ok ? await r.text() : null]; },
+  ];
+  const plan = [[0, MODEL], [0, null], [1, MODEL]];
+  if (!S.pollKey) plan.push([2, 'openai-fast'], [2, 'openai']);
+  let r = null, last = '', needKey = false;
+  for (const [k, m] of plan) {
+    let out;
+    try {
+      if (k === 2) { r = await fetch(API().text + encodeURIComponent(prompt) + '?model=' + m + '&private=true&referrer=panelforge'); out = r.ok ? await r.text() : null; }
+      else [r, out] = await tries[k](m);
+    } catch (e) { last = offlineMsg(); continue; }
+    if (out != null && out.trim()) return out;
+    if (r.status === 401 || r.status === 402 || r.status === 403) needKey = true;
+    if (r.status === 429) throw new Error('Story AI is busy (rate limit) - wait a moment and retry');
     last = await readError(r);
-    if (r.status !== 404 && r.status !== 400) break; // only a missing/unknown model is worth retrying
   }
-  if (r.status === 502) throw new Error(offlineMsg());
-  if (r.status === 429) throw new Error('Story AI is busy (rate limit) - wait a moment and retry');
+  if (needKey) throw new Error(S.pollKey ? 'Pollinations did not accept your key - check it in Settings (it must start with sk_) and that it has credit'
+    : 'The story AI now needs a free Pollinations key. Get one at enter.pollinations.ai (use a key starting with sk_) and paste it in Settings.');
   throw new Error('Story AI error ' + last);
 }
 function parseJSON(t) {
@@ -843,7 +853,7 @@ VIEWS.settings = async () => {
     <p class="small muted">Pollinations works right away but free use is limited to about one picture every 15 seconds. Stable Diffusion (Forge or AUTOMATIC1111) runs on your own laptop: no limits and no filters, and the model you load decides the art.</p>` : '<p class="small muted">Phone mode draws with Pollinations, a free online AI. Free use is limited to about one picture every 15 seconds; a free key from enter.pollinations.ai removes the wait.</p>'}
     <div class="card"><h3>Pollinations</h3>
       <label class="f" for="s-pm">Model</label><input id="s-pm" type="text" data-s="pollModel" value="${esc(S.pollModel)}" list="pmodels"><datalist id="pmodels"><option value="flux"><option value="zimage"><option value="turbo"><option value="kontext"></datalist>
-      <label class="f" for="s-pk">Free API key <small>(optional, from enter.pollinations.ai - removes the 15s wait)</small></label><input id="s-pk" type="password" data-s="pollKey" value="${esc(S.pollKey)}" autocomplete="off"></div>
+      <label class="f" for="s-pk">Free API key <small>(from enter.pollinations.ai, starts with sk_ - needed for the story AI, removes the 15s wait)</small></label><input id="s-pk" type="password" data-s="pollKey" value="${esc(S.pollKey)}" autocomplete="off"></div>
     ${SERVER ? `<div class="card"><h3>Stable Diffusion (laptop)</h3>
       <label class="f" for="s-model">Checkpoint model</label><select id="s-model" data-s="sdModel"><option value="">(whatever is loaded)</option>${S.sdModel ? `<option selected value="${esc(S.sdModel)}">${esc(S.sdModel)}</option>` : ''}</select>
       <button class="btn" data-act="models" style="margin-top:8px">Load model list from laptop</button>
