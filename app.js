@@ -754,7 +754,7 @@ VIEWS.character = async ({ id, cid }, tok) => {
     if (m) { c.name = m[1].trim(); c.desc = m[2].trim(); } else { c.desc = c.text.trim(); if (!c.name) c.name = 'Character ' + (p.characters.length + (existing ? 0 : 1)); } };
   frame(existing ? (c.name || 'Character') : 'New character', `
     <div class="row" style="align-items:flex-start;flex-wrap:nowrap"><img class="portrait" id="por" alt="Portrait" ${c.portrait ? '' : 'hidden'}><div class="portrait" id="porph" ${c.portrait ? 'hidden' : ''} style="display:grid;place-items:center;font-size:13px;text-align:center;padding:8px" >No portrait yet</div>
-      <div class="grow"><p class="small muted" style="margin-top:0">Your description is added to every panel this character is in, so they look the same through the whole manga. Draw a portrait to check it.</p>
+      <div class="grow"><p class="small muted" style="margin-top:0">Your description is added to every panel this character is in, so they look the same through the whole manga. The drawing always shows them full body, head to toe, so you can check the whole outfit.</p>
       <button class="btn wide" data-act="portrait" id="pbtn">${ICON.brush} ${c.portrait ? 'Redraw portrait' : 'Draw portrait'}</button></div></div>
     <label class="f" for="ch-desc">Description <small>(start with the name and a colon, then looks, then personality)</small></label>
     <textarea id="ch-desc" data-k="text" style="min-height:240px" placeholder="Mira: young woman, slim. Messy shoulder-length teal hair, warm brown eyes, freckles. Oversized yellow raincoat over a black hoodie, ripped jeans, red sneakers. Cheerful, reckless and loyal; a street courier who knows every shortcut in the city.">${esc(c.text)}</textarea>
@@ -770,8 +770,8 @@ VIEWS.character = async ({ id, cid }, tok) => {
     parse(); if (!charLook(c)) return toast('Write a description first');
     t.disabled = true; t.innerHTML = '<span class="spin"></span> Drawing…';
     try {
-      const st = styleOf(p); const { w, h } = sizeFor(3 / 4);
-      const blob = await genImage({ prompt: [st.p, 'character design sheet portrait, upper body, facing viewer, simple plain background', charLook(c), 'no text'].join(', '),
+      const st = styleOf(p); const { w, h } = sizeFor(2 / 3);
+      const blob = await genImage({ prompt: [st.p, 'full body character design, entire figure visible from head to toe including feet and shoes, standing pose, facing viewer, centered, zoomed out, simple plain background', charLook(c), 'no text'].join(', '),
         negative: negPrompt(p), w, h, seed: c.seed }, s => { if (live(tok)) t.innerHTML = `<span class="spin"></span> Waiting ${s}s…`; });
       const old = c.portrait; c.portrait = await setImage(blob);
       if (existing) commit();
