@@ -42,6 +42,7 @@ const DEFAULTS = {
   base: 768, negExtra: '',
   textEngine: 'pollinations',   // 'pollinations' | 'ollama' | 'off'
   ollamaModel: 'llama3.1',
+  adult: false,                 // Adult (18+) mode: adults-only safeguards are always on with it
 };
 let S = { ...DEFAULTS };
 try { Object.assign(S, JSON.parse(localStorage.getItem('pf-settings') || '{}')); } catch (e) {}
@@ -326,10 +327,21 @@ function panelPrompt(proj, pn) {
     proj.genre && proj.genre.toLowerCase() + ' story', pn.extra, 'no text, no speech bubbles']
     .filter(Boolean).join(', ');
 }
+/* ---- Adult mode: adults only, always ---- */
+const MINOR_RX = /\b(child|children|childlike|child-like|kid|kids|kiddo|minor|minors|underage|under-age|teen|teens|teenage|teenager|teenagers|adolescent|adolescents|preteen|pre-teen|tween|loli|lolis|lolita|shota|shotacon|lolicon|toddler|infant|baby-faced|schoolgirl|schoolgirls|schoolboy|schoolboys|school uniform|high school|highschool|middle school|junior high|elementary school|grade school|young girl|young boy|little girl|little boy|1[0-7][ -]?(?:year|yr)s?[ -]?old|aged? 1[0-7])\b/i;
+const ADULT_POS = 'all characters are adults, adult woman and adult man proportions, mature adult faces, aged 25 and over';
+const ADULT_NEG = 'child, children, kid, minor, underage, teen, teenager, loli, shota, childlike, young-looking, baby face, petite childlike body, flat chested child, school uniform, schoolgirl, chibi';
+function adultCheck(text) {
+  if (!S.adult) return;
+  const m = String(text || '').match(MINOR_RX);
+  if (m) throw new Error(`Adult mode blocks anything involving minors or school settings ("${m[0]}"). Characters must be adults - change that wording and try again.`);
+}
+const ADULT_RULE = 'IMPORTANT: This is an adults-only story. Every character is an adult aged 25 or older. Never include, mention or imply minors, children, teenagers, schools or school uniforms, or childlike bodies or behaviour.\n';
+
 function negPrompt(proj, pn) {
   const n = pn ? (pn.chars.length + othersCount(pn.others)) : 0;
   return [n && n < 4 ? 'extra people, extra person, duplicate character, background crowd' : '', 'text, words, letters, speech bubble, watermark, signature, logo, lowres, blurry, jpeg artifacts, bad anatomy, bad hands, extra fingers, missing fingers, deformed, disfigured',
-    styleOf(proj).bw ? 'color, colorful' : '', S.negExtra].filter(Boolean).join(', ');
+    styleOf(proj).bw ? 'color, colorful' : '', S.adult ? ADULT_NEG : '', S.negExtra].filter(Boolean).join(', ');
 }
 const r64 = v => clamp(Math.round(v / 64) * 64, 320, 1536);
 function sizeFor(aspect) { const A = S.base * S.base; return { w: r64(Math.sqrt(A * aspect)), h: r64(Math.sqrt(A / aspect)) }; }
@@ -341,6 +353,7 @@ async function readError(r) {
 }
 let lastPoll = 0;
 async function genImage({ prompt, negative, w, h, seed }, onWait) {
+  if (S.adult) { adultCheck(prompt); if (/\bchibi\b/i.test(prompt)) throw new Error('Adult mode does not allow the Chibi style - pick another art style for this manga.'); prompt = ADULT_POS + ', ' + prompt; }
   if (S.engine === 'sd' && SERVER) {
     const body = { prompt, negative_prompt: negative, steps: +S.sdSteps, cfg_scale: +S.sdCfg, width: w, height: h, seed,
       sampler_name: S.sdSampler || undefined, batch_size: 1, n_iter: 1 };
@@ -370,6 +383,7 @@ async function genImage({ prompt, negative, w, h, seed }, onWait) {
 }
 
 async function genText(prompt) {
+  if (S.adult) prompt = ADULT_RULE + prompt;
   if (S.textEngine === 'off') throw new Error('Story AI is off - turn it on in Settings');
   if (S.textEngine === 'ollama' && SERVER) {
     const r = await fetch('/ollama/api/generate', { method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -910,12 +924,19 @@ VIEWS.settings = async () => {
     <div class="card"><h3>Picture size</h3>
       <label class="f" for="s-base">Detail level</label><select id="s-base" data-s="base">${[[512, 'Fast (512 - SD 1.5 models)'], [768, 'Balanced (768)'], [1024, 'High (1024 - SDXL / Flux)']].map(([v, l]) => `<option value="${v}" ${+S.base === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
       <label class="f" for="s-neg">Always avoid <small>(added to negative prompt)</small></label><input id="s-neg" type="text" data-s="negExtra" value="${esc(S.negExtra)}" placeholder="e.g. extra limbs, cropped head"></div>
+    <h2 style="margin-top:20px">Adult content</h2>
+    <div class="card"><label class="row" style="min-height:44px"><input type="checkbox" id="s-adult" ${S.adult ? 'checked' : ''} style="width:22px;height:22px"> Adult mode (18+)</label>
+      <p class="small muted" style="margin-bottom:0">For adult manga. Every character is drawn and written as an adult (25+). Anything involving minors, teens or school settings is blocked, and the Chibi style is off. Online Pollinations still applies its own rules - for fully uncensored art, use Stable Diffusion on your laptop with a model that allows it.</p></div>
     <h2 style="margin-top:20px">Story AI</h2>
     <div class="chips" style="margin-top:10px">${[['pollinations', 'Pollinations (online)'], ...(SERVER ? [['ollama', 'Ollama on laptop']] : []), ['off', 'Off']].map(([v, l]) => `<button type="button" class="chip" data-act="txt" data-v="${v}" aria-pressed="${S.textEngine === v}">${l}</button>`).join('')}</div>
     ${SERVER ? `<div class="card"><label class="f" for="s-om" style="margin-top:0">Ollama model</label><input id="s-om" type="text" data-s="ollamaModel" value="${esc(S.ollamaModel)}" placeholder="llama3.1"></div>` : ''}
     <p class="small muted">Everything you make is stored on this phone, in this app. Use “Save backup” inside a manga now and then, and before clearing Chrome's data.</p>`);
   MAIN.oninput = e => { const k = e.target.dataset.s; if (!k) return; S[k] = e.target.type === 'number' || k === 'base' ? +e.target.value : e.target.value; saveSettings(); };
   MAIN.onchange = e => { const k = e.target.dataset.s; if (k) { S[k] = k === 'base' ? +e.target.value : e.target.value; saveSettings(); } };
+  $('#s-adult').onchange = e => {
+    if (e.target.checked && !confirm('Turn on Adult mode?\n\nOnly for adults (18+). All characters must be adults - anything involving minors is blocked.')) { e.target.checked = false; return; }
+    S.adult = e.target.checked; saveSettings(); toast(S.adult ? 'Adult mode on' : 'Adult mode off');
+  };
   ACT.eng = t => { S.engine = t.dataset.v; saveSettings(); $$('[data-act=eng]').forEach(x => x.setAttribute('aria-pressed', x.dataset.v === S.engine)); };
   ACT.txt = t => { S.textEngine = t.dataset.v; saveSettings(); $$('[data-act=txt]').forEach(x => x.setAttribute('aria-pressed', x.dataset.v === S.textEngine)); };
   ACT.models = async () => {
