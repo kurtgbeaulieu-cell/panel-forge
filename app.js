@@ -881,7 +881,7 @@ async function restoreBackup(file) {
     SERVER = r.ok && (await r.json()).server === true;
   } catch (e) { SERVER = false; }
   if (!SERVER) { if (S.engine === 'sd') S.engine = 'pollinations'; if (S.textEngine === 'ollama') S.textEngine = 'pollinations'; }
-  if ('serviceWorker' in navigator && window.isSecureContext && !SERVER) navigator.serviceWorker.register('sw.js').catch(() => {});
+  if ('serviceWorker' in navigator && window.isSecureContext && !SERVER) navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(r => r.update()).catch(() => {});
   try { (await DB.allProjects()).forEach(p => PROJ.set(p.id, p)); } catch (e) {}
   stack.push({ name: 'home', params: {} }); history.replaceState({ d: 1 }, '');
   show();
