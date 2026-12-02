@@ -86,11 +86,15 @@ const PROJ = new Map();     // id -> project (loaded copy)
 const saveTimers = {};
 function save(p, now) {
   p.updated = Date.now();
-  clearTimeout(saveTimers[p.id]);
-  const go = () => DB.putProject(p).catch(() => toast('Could not save - phone storage may be full'));
+  clearTimeout(saveTimers[p.id]); delete saveTimers[p.id];
+  const go = () => { delete saveTimers[p.id]; return DB.putProject(p).catch(() => toast('Could not save - phone storage may be full')); };
   if (now) return go();
   saveTimers[p.id] = setTimeout(go, 400);
 }
+// Write every project with unsaved changes right now (Save button, app going to background).
+function flushSaves() { return Promise.all(Object.keys(saveTimers).map(id => { const p = PROJ.get(id); return p ? save(p, true) : null; })); }
+addEventListener('pagehide', flushSaves);
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') flushSaves(); });
 
 const imgCache = new Map(); // image id -> Promise<HTMLImageElement>
 function loadImg(id) {
@@ -397,6 +401,12 @@ function nav(name, params = {}, replace) {
 function back() { if (stack.length > 1) history.back(); }
 window.addEventListener('popstate', () => { if (stack.length > 1) { stack.pop(); show(); } });
 $('#back').onclick = back;
+$('#savebtn').onclick = async () => {
+  const cur = stack[stack.length - 1]; const p = cur && cur.params && cur.params.id && getProj(cur.params.id);
+  const a = document.activeElement; if (a && a.blur && MAIN.contains(a)) a.blur(); // commit the field being typed in
+  await flushSaves(); if (p) await save(p, true);
+  toast(p ? `Saved "${p.title || 'manga'}"` : 'Everything is saved');
+};
 $('#gear').onclick = () => { const cur = stack[stack.length - 1]; if (cur && cur.name !== 'settings') nav('settings'); };
 
 let ACT = {};
@@ -569,13 +579,51 @@ VIEWS.project = async ({ id, tab = 'chapters', fresh }, tok) => {
   for (const im of $$('img[data-img]')) loadImg(im.dataset.img).then(x => { if (x && live(tok)) im.src = x.src; });
 };
 
+async function planChapter(p, ci) {
+  const c = p.chapters[ci];
+  const prev = p.chapters.slice(0, ci).map((x, i) => `Chapter ${i + 1}: ${x.summary || x.title}`).join('\n');
+  const notes = c.summary.trim();
+  const txt = await genText(`You are a manga writer. Manga: "${p.title}". Genre: ${p.genre || 'any'}. Story idea: ${p.synopsis || 'surprise me'}.
+Characters:\n${castText(p)}\n${prev ? 'Earlier chapters:\n' + prev + '\n' : ''}${notes ? `The author's notes for this chapter (keep every event and detail, expand them into a fuller plan):\n${notes}\n` : ''}Write a plan for chapter ${ci + 1} of ${p.chapters.length}, which has ${c.pages.length} pages. Give a short chapter title on the first line, then 5-9 sentences of what happens, paced across the pages. Plain text only.`);
+  const lines = txt.trim().split('\n').filter(Boolean);
+  if (lines.length > 1) { c.title = lines[0].replace(/^(chapter\s*\d+\s*[:\-–]\s*)|[*#"]/gi, '').trim().slice(0, 60) || c.title; c.summary = lines.slice(1).join(' ').trim(); }
+  else c.summary = txt.trim();
+}
+async function writePage(p, ci, pi) {
+  const c = p.chapters[ci], pg = c.pages[pi];
+  const prevPg = c.pages[pi - 1];
+  const prevTxt = prevPg ? prevPg.panels.map((x, i) => `Panel ${i + 1}: ${x.desc} ${x.bubbles.map(b => '"' + b.text + '"').join(' ')}`).join('\n') : '(this is the first page of the chapter)';
+  const txt = await genText(`You are a manga writer. Write page ${pi + 1} of ${c.pages.length} of chapter ${ci + 1} ("${c.title}") of the manga "${p.title}".
+Genre: ${p.genre || 'any'}. Story idea: ${p.synopsis || 'surprise me'}.
+Chapter plan: ${c.summary || '(none - continue the story naturally)'}
+Characters:\n${castText(p)}
+Previous page:\n${prevTxt}
+Write exactly ${pg.panels.length} panels. Keep dialogue short like real manga (max 15 words per bubble, 0-2 bubbles per panel).
+Reply with ONLY this JSON and nothing else:
+{"panels":[{"description":"what is visible in the panel, 1-2 sentences, describe action, setting and expressions","shot":"one of: ${SHOTS.slice(1).map(s => s[1]).join(', ')}","characters":["exact character names in the panel"],"dialogue":[{"speaker":"name or Narrator","text":"...","type":"speech|thought|shout|narration"}]}]}`);
+  const j = parseJSON(txt); const arr = Array.isArray(j.panels) ? j.panels : [];
+  if (!arr.length) throw new Error('Story AI gave no panels - try again');
+  pg.panels.forEach((pn, i) => {
+    const a = arr[i]; if (!a) return;
+    pn.desc = String(a.description || '').trim();
+    const sh = String(a.shot || '').toLowerCase(); const m = SHOTS.find(s => s[0] !== 'auto' && sh && (s[1].toLowerCase().startsWith(sh.slice(0, 6)) || sh.includes(s[1].toLowerCase().split(' ')[0])));
+    pn.shot = m ? m[0] : 'auto';
+    const names = (a.characters || []).map(n => String(n).toLowerCase());
+    pn.chars = p.characters.filter(ch => ch.name && names.some(n => n.includes(ch.name.toLowerCase()) || ch.name.toLowerCase().includes(n))).map(ch => ch.id);
+    pn.bubbles = (a.dialogue || []).slice(0, 4).map(dl => ({ id: uid(), who: String(dl.speaker || ''), text: String(dl.text || '').trim(),
+      kind: BUBBLE_TYPES.some(b => b[0] === dl.type) ? dl.type : (String(dl.speaker).toLowerCase() === 'narrator' ? 'narration' : 'speech') })).filter(b => b.text);
+  });
+}
+
 VIEWS.chapter = async ({ id, ci }, tok) => {
   const p = getProj(id); const c = p?.chapters[ci]; if (!c) return back();
   frame(`Ch. ${ci + 1}: ${c.title}`, `
     <label class="f" for="c-title">Chapter title</label><input id="c-title" type="text" value="${esc(c.title)}">
-    <label class="f" for="c-sum">What happens in this chapter <small>(helps the story AI)</small></label>
+    <label class="f" for="c-sum">What happens in this chapter <small>(rough notes are fine - the AI expands them)</small></label>
     <textarea id="c-sum" placeholder="Kai arrives in the cursed village and meets Rin…">${esc(c.summary)}</textarea>
-    <button class="btn" data-act="plan" id="plan">${ICON.spark} Write chapter plan with AI</button>
+    <div class="row"><button class="btn" data-act="plan" id="plan">${ICON.spark} Write chapter plan with AI</button>
+    <button class="btn red" data-act="auto">${ICON.spark} Make whole chapter with AI</button></div>
+    <p class="small muted">Make whole chapter: expands your notes into a plan, writes every page's panels and dialogue from it, then draws all the panels.</p>
     <div class="sec"><h2>Pages</h2><span class="small muted">Tap a page to edit it</span></div>
     <div class="grid">${c.pages.map((pg, i) => `<button class="pg" data-act="page" data-i="${i}"><canvas data-pg="${i}" width="100" height="141"></canvas>Page ${i + 1}</button>`).join('')}</div>
     <div class="row" style="margin-top:16px"><button class="btn" data-act="addpage">${ICON.plus} Add page</button><button class="btn" data-act="export">${ICON.save} Save chapter images</button></div>
@@ -594,15 +642,27 @@ VIEWS.chapter = async ({ id, ci }, tok) => {
   };
   ACT.plan = async t => {
     t.disabled = true; t.innerHTML = '<span class="spin"></span> Writing…';
+    try { await planChapter(p, ci); save(p); show(); }
+    catch (e) { toast(e.message, 4500); t.disabled = false; t.innerHTML = ICON.spark + ' Write chapter plan with AI'; }
+  };
+  ACT.auto = async t => {
+    if (!p.characters.length && !confirm('No characters yet - the AI will invent them in the text but they won\'t look consistent. Continue?')) return;
+    const written = pg => pg.panels.some(x => x.desc.trim());
+    const redo = c.pages.some(written) && confirm('Some pages already have panel descriptions. Rewrite them too?\n\nOK = rewrite every page\nCancel = only fill empty pages');
+    t.disabled = true; const st = m => { if (live(tok)) $('#bulk').textContent = m; };
     try {
-      const prev = p.chapters.slice(0, ci).map((x, i) => `Chapter ${i + 1}: ${x.summary || x.title}`).join('\n');
-      const txt = await genText(`You are a manga writer. Manga: "${p.title}". Genre: ${p.genre || 'any'}. Story idea: ${p.synopsis || 'surprise me'}.
-Characters:\n${castText(p)}\n${prev ? 'Earlier chapters:\n' + prev + '\n' : ''}Write a plan for chapter ${ci + 1} of ${p.chapters.length}, which has ${c.pages.length} pages. Give a short chapter title on the first line, then 4-7 sentences of what happens, paced across the pages. Plain text only.`);
-      const lines = txt.trim().split('\n').filter(Boolean);
-      if (lines.length > 1) { c.title = lines[0].replace(/^(chapter\s*\d+\s*[:\-–]\s*)|[*#"]/gi, '').trim().slice(0, 60) || c.title; c.summary = lines.slice(1).join(' ').trim(); }
-      else c.summary = txt.trim();
-      save(p); show();
-    } catch (e) { toast(e.message, 4500); t.disabled = false; t.innerHTML = ICON.spark + ' Write chapter plan with AI'; }
+      if (redo || !c.pages.some(written)) { st('Step 1/3: planning the chapter…'); await planChapter(p, ci); save(p); }
+      if (live(tok)) { $('#c-title').value = c.title; $('#c-sum').value = c.summary; }
+      for (let i = 0; i < c.pages.length; i++) {
+        if (!redo && written(c.pages[i])) continue;
+        st(`Step 2/3: writing page ${i + 1} of ${c.pages.length}…`); await writePage(p, ci, i); save(p);
+        const cv = $(`canvas[data-pg="${i}"]`); if (cv && live(tok)) renderPage(cv, p, c.pages[i], 0.2);
+      }
+      await flushSaves();
+      if (!live(tok)) return toast('Chapter written. Open it again to draw the panels.', 4500);
+      st('Step 3/3: drawing…'); t.disabled = false; await ACT.drawall($('#drawall'));
+    } catch (e) { toast(e.message, 5000); st('Stopped: ' + e.message + ' - tap the button again to continue.'); }
+    if (live(tok)) t.disabled = false;
   };
   ACT.export = async t => {
     t.disabled = true; const cv = document.createElement('canvas');
@@ -715,28 +775,7 @@ VIEWS.page = async ({ id, ci, pi }, tok) => {
     if (pg.panels.some(x => x.desc.trim() || x.bubbles.length) && !confirm('Replace this page\'s panel descriptions and bubbles with AI-written ones? (Art stays.)')) return;
     t.disabled = true; t.innerHTML = '<span class="spin"></span> Writing page…';
     try {
-      const prevPg = c.pages[pi - 1];
-      const prevTxt = prevPg ? prevPg.panels.map((x, i) => `Panel ${i + 1}: ${x.desc} ${x.bubbles.map(b => '"' + b.text + '"').join(' ')}`).join('\n') : '(this is the first page of the chapter)';
-      const txt = await genText(`You are a manga writer. Write page ${pi + 1} of ${c.pages.length} of chapter ${ci + 1} ("${c.title}") of the manga "${p.title}".
-Genre: ${p.genre || 'any'}. Story idea: ${p.synopsis || 'surprise me'}.
-Chapter plan: ${c.summary || '(none - continue the story naturally)'}
-Characters:\n${castText(p)}
-Previous page:\n${prevTxt}
-Write exactly ${pg.panels.length} panels. Keep dialogue short like real manga (max 15 words per bubble, 0-2 bubbles per panel).
-Reply with ONLY this JSON and nothing else:
-{"panels":[{"description":"what is visible in the panel, 1-2 sentences, describe action, setting and expressions","shot":"one of: ${SHOTS.slice(1).map(s => s[1]).join(', ')}","characters":["exact character names in the panel"],"dialogue":[{"speaker":"name or Narrator","text":"...","type":"speech|thought|shout|narration"}]}]}`);
-      const j = parseJSON(txt); const arr = Array.isArray(j.panels) ? j.panels : [];
-      if (!arr.length) throw new Error('Story AI gave no panels - try again');
-      pg.panels.forEach((pn, i) => {
-        const a = arr[i]; if (!a) return;
-        pn.desc = String(a.description || '').trim();
-        const sh = String(a.shot || '').toLowerCase(); const m = SHOTS.find(s => s[0] !== 'auto' && sh && (s[1].toLowerCase().startsWith(sh.slice(0, 6)) || sh.includes(s[1].toLowerCase().split(' ')[0])));
-        pn.shot = m ? m[0] : 'auto';
-        const names = (a.characters || []).map(n => String(n).toLowerCase());
-        pn.chars = p.characters.filter(ch => ch.name && names.some(n => n.includes(ch.name.toLowerCase()) || ch.name.toLowerCase().includes(n))).map(ch => ch.id);
-        pn.bubbles = (a.dialogue || []).slice(0, 4).map(dl => ({ id: uid(), who: String(dl.speaker || ''), text: String(dl.text || '').trim(),
-          kind: BUBBLE_TYPES.some(b => b[0] === dl.type) ? dl.type : (String(dl.speaker).toLowerCase() === 'narrator' ? 'narration' : 'speech') })).filter(b => b.text);
-      });
+      await writePage(p, ci, pi);
       save(p); show(); toast('Page written - check it, then tap Draw all panels');
     } catch (e) { toast(e.message, 4500); t.disabled = false; t.innerHTML = ICON.spark + ' Write this page with AI'; }
   };
@@ -883,6 +922,7 @@ async function restoreBackup(file) {
   if (!SERVER) { if (S.engine === 'sd') S.engine = 'pollinations'; if (S.textEngine === 'ollama') S.textEngine = 'pollinations'; }
   if ('serviceWorker' in navigator && window.isSecureContext && !SERVER) navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(r => r.update()).catch(() => {});
   try { (await DB.allProjects()).forEach(p => PROJ.set(p.id, p)); } catch (e) {}
+  try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (e) {} // ask the phone not to clear our data
   stack.push({ name: 'home', params: {} }); history.replaceState({ d: 1 }, '');
   show();
 })();
