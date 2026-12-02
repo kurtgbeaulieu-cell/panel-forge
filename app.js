@@ -353,16 +353,24 @@ async function genText(prompt) {
     if (!r.ok) throw new Error(r.status === 502 ? 'Ollama is not running on the laptop' : 'Ollama error ' + await readError(r));
     return (await r.json()).response || '';
   }
-  let r;
-  if (S.pollKey) {
-    r = await fetch(API().gen + 'v1/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + S.pollKey },
-      body: JSON.stringify({ model: 'openai', messages: [{ role: 'user', content: prompt }] }) });
-    if (!r.ok) throw new Error('Story AI error ' + await readError(r));
-    const j = await r.json(); return j.choices?.[0]?.message?.content || '';
+  // Pollinations keeps retiring text models (an old name answers 404), so try several before giving up.
+  const MODELS = ['openai-fast', 'openai', 'mistral'];
+  let r, last = '';
+  for (const model of MODELS) {
+    if (S.pollKey) {
+      try { r = await fetch(API().gen + 'v1/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + S.pollKey },
+        body: JSON.stringify({ model, messages: [{ role: 'user', content: prompt }] }) }); } catch (e) { throw new Error(offlineMsg()); }
+      if (r.ok) { const j = await r.json(); return j.choices?.[0]?.message?.content || ''; }
+    } else {
+      try { r = await fetch(API().text + encodeURIComponent(prompt) + '?model=' + model + '&private=true&referrer=panelforge'); } catch (e) { throw new Error(offlineMsg()); }
+      if (r.ok) return r.text();
+    }
+    last = await readError(r);
+    if (r.status !== 404 && r.status !== 400) break; // only a missing/unknown model is worth retrying
   }
-  try { r = await fetch(API().text + encodeURIComponent(prompt) + '?model=openai&private=true&referrer=panelforge'); } catch (e) { throw new Error(offlineMsg()); }
-  if (!r.ok) throw new Error(r.status === 502 ? offlineMsg() : 'Story AI error ' + await readError(r));
-  return r.text();
+  if (r.status === 502) throw new Error(offlineMsg());
+  if (r.status === 429) throw new Error('Story AI is busy (rate limit) - wait a moment and retry');
+  throw new Error('Story AI error ' + last);
 }
 function parseJSON(t) {
   const a = t.indexOf('{'), b = t.lastIndexOf('}');
