@@ -147,7 +147,7 @@ const LAYOUTS = {
 const LIMITS = { chapters: [1, 50], pages: [1, 60], panels: [1, 9] };
 const styleOf = p => STYLES.find(s => s.id === p.style) || STYLES[0];
 
-const newPanel = () => ({ id: uid(), desc: '', shot: 'auto', chars: [], bubbles: [], img: null, seed: rseed(), lock: false, extra: '' });
+const newPanel = () => ({ id: uid(), desc: '', shot: 'auto', chars: [], bubbles: [], img: null, seed: rseed(), lock: false, extra: '', others: '' });
 const newPage = n => ({ id: uid(), layout: 0, panels: Array.from({ length: n }, newPanel) });
 const newChapter = (i, pages, panels) => ({ id: uid(), title: `Chapter ${i + 1}`, summary: '', pages: Array.from({ length: pages }, () => newPage(panels)) });
 
@@ -295,16 +295,40 @@ function charLook(c) {
   return [c.gender, c.build && c.build + ' build', c.hair && c.hair + ' hair', c.eyes && c.eyes + ' eyes',
     c.outfit && 'wearing ' + c.outfit, c.features, c.extra].filter(Boolean).join(', ');
 }
+const NUMW = { a: 1, an: 1, one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10, couple: 2, pair: 2, few: 3, several: 4 };
+// How many unnamed people "Others" adds: "2 thugs, a guard" -> 3. Crowds count as many.
+function othersCount(t) {
+  t = String(t || '').toLowerCase().trim(); if (!t) return 0;
+  if (/\b(crowd|army|horde|swarm|mob|dozens|many)\b/.test(t)) return 99;
+  let n = 0; const parts = t.split(/,|\band\b|\+|;/).map(x => x.trim()).filter(Boolean);
+  for (const x of parts) { const m = x.match(/^(\d+)/) || x.match(/^(a|an|one|two|three|four|five|six|seven|eight|nine|ten|couple|pair|few|several)\b/); n += m ? (+m[1] || NUMW[m[1]] || 1) : 1; }
+  return n;
+}
+// Short version of a character's look so several characters fit in one prompt.
+function lookShort(c, budget) {
+  const t = charLook(c); if (t.length <= budget) return t;
+  const cut = t.slice(0, budget); const end = Math.max(cut.lastIndexOf('. '), cut.lastIndexOf(', '));
+  return (end > budget * 0.5 ? cut.slice(0, end) : cut).trim();
+}
 function panelPrompt(proj, pn) {
   const st = styleOf(proj); const shot = SHOTS.find(s => s[0] === pn.shot);
   const chars = pn.chars.map(id => proj.characters.find(c => c.id === id)).filter(Boolean);
-  const people = chars.length === 1 ? 'solo, 1 character' : chars.length > 1 ? `${chars.length} characters` : '';
-  return [st.p, proj.genre && proj.genre.toLowerCase() + ' story', shot && shot[2], people, pn.desc,
-    ...chars.map(c => `(${charLook(c)})`), pn.extra, 'no text, no speech bubbles']
+  const others = String(pn.others || '').trim(); const on = othersCount(others);
+  const total = chars.length + on;
+  const who = [...chars.map(c => c.name), others].filter(Boolean).join(' and ');
+  const count = !total ? '' : on >= 99 ? `${who}, a crowd scene` :
+    total === 1 ? `exactly one person in the image: ${who}, solo` : `exactly ${total} people in the image, no more and no less: ${who}`;
+  const budget = Math.max(140, Math.floor(520 / Math.max(1, chars.length)));
+  // Order matters: art AIs pay most attention to the start, so composition and action come first, looks after.
+  return [st.p, shot && shot[2], count, pn.desc,
+    ...chars.map(c => `${c.name}: ${lookShort(c, budget)}`),
+    others && `${others} clearly visible in the scene`,
+    proj.genre && proj.genre.toLowerCase() + ' story', pn.extra, 'no text, no speech bubbles']
     .filter(Boolean).join(', ');
 }
-function negPrompt(proj) {
-  return ['text, words, letters, speech bubble, watermark, signature, logo, lowres, blurry, jpeg artifacts, bad anatomy, bad hands, extra fingers, missing fingers, deformed, disfigured',
+function negPrompt(proj, pn) {
+  const n = pn ? (pn.chars.length + othersCount(pn.others)) : 0;
+  return [n && n < 4 ? 'extra people, extra person, duplicate character, background crowd' : '', 'text, words, letters, speech bubble, watermark, signature, logo, lowres, blurry, jpeg artifacts, bad anatomy, bad hands, extra fingers, missing fingers, deformed, disfigured',
     styleOf(proj).bw ? 'color, colorful' : '', S.negExtra].filter(Boolean).join(', ');
 }
 const r64 = v => clamp(Math.round(v / 64) * 64, 320, 1536);
@@ -401,7 +425,7 @@ async function drawPanel(proj, page, pn, refresh) {
   const { w, h } = sizeFor(box.w / box.h);
   JOBS.set(pn.id, 'Drawing…'); refresh && refresh();
   try {
-    const blob = await genImage({ prompt: panelPrompt(proj, pn), negative: negPrompt(proj), w, h, seed: pn.seed },
+    const blob = await genImage({ prompt: panelPrompt(proj, pn), negative: negPrompt(proj, pn), w, h, seed: pn.seed },
       s => { JOBS.set(pn.id, `Waiting ${s}s (free-tier limit)…`); refresh && refresh(); });
     const old = pn.img; pn.img = await setImage(blob); save(proj, true); dropImage(old);
   } catch (e) { toast(e.message || 'Drawing failed', 4500); }
@@ -631,9 +655,12 @@ STRICT RULES:
 - Only use the characters listed above, by their exact names. Do not invent new named characters; unnamed background people are fine.
 - Never change a character's looks, outfit or personality from their description.
 - Panel descriptions must be visual: what the camera sees (who, pose, action, expression, setting). No inner thoughts or backstory in descriptions.
+- "characters" must list EVERY named character visible in that panel, and nobody who is not visible.
+- "others" must list every unnamed person visible (enemies, guards, crowd) WITH a number, e.g. "3 armed gang thugs". If the plan mentions enemies or opponents on this page, they must appear in the panels where the action happens. Use "" if there is nobody else.
+- The description must agree with "characters" and "others": do not mention people who are not listed there.
 Write exactly ${pg.panels.length} panels. Keep dialogue short like real manga (max 15 words per bubble, 0-2 bubbles per panel).
 Reply with ONLY this JSON and nothing else:
-{"panels":[{"description":"what is visible in the panel, 1-2 sentences, describe action, setting and expressions","shot":"one of: ${SHOTS.slice(1).map(s => s[1]).join(', ')}","characters":["exact character names in the panel"],"dialogue":[{"speaker":"name or Narrator","text":"...","type":"speech|thought|shout|narration"}]}]}`);
+{"panels":[{"description":"what is visible in the panel, 1-2 sentences, describe action, setting and expressions","shot":"one of: ${SHOTS.slice(1).map(s => s[1]).join(', ')}","characters":["exact character names in the panel"],"others":"unnamed people visible, with a number, or empty","dialogue":[{"speaker":"name or Narrator","text":"...","type":"speech|thought|shout|narration"}]}]}`);
   const j = parseJSON(txt); const arr = Array.isArray(j.panels) ? j.panels : [];
   if (!arr.length) throw new Error('Story AI gave no panels - try again');
   pg.panels.forEach((pn, i) => {
@@ -643,6 +670,7 @@ Reply with ONLY this JSON and nothing else:
     pn.shot = m ? m[0] : 'auto';
     const names = (a.characters || []).map(n => String(n).toLowerCase());
     pn.chars = p.characters.filter(ch => ch.name && names.some(n => n.includes(ch.name.toLowerCase()) || ch.name.toLowerCase().includes(n))).map(ch => ch.id);
+    pn.others = String(a.others || '').trim();
     pn.bubbles = (a.dialogue || []).slice(0, 4).map(dl => ({ id: uid(), who: String(dl.speaker || ''), text: String(dl.text || '').trim(),
       kind: BUBBLE_TYPES.some(b => b[0] === dl.type) ? dl.type : (String(dl.speaker).toLowerCase() === 'narrator' ? 'narration' : 'speech') })).filter(b => b.text);
   });
@@ -732,6 +760,8 @@ VIEWS.page = async ({ id, ci, pi }, tok) => {
       <label class="f" for="d-${pn.id}" style="margin-top:4px">What we see</label>
       <textarea id="d-${pn.id}" data-pid="${pn.id}" data-k="desc" placeholder="Kai stands on the rooftop at night, sword drawn, rain falling">${esc(pn.desc)}</textarea>
       <label class="f">Who is in it</label><div class="chips">${charChips(pn)}</div>
+      <label class="f" for="o-${pn.id}">Others in the panel <small>(enemies, crowd - with how many)</small></label>
+      <input id="o-${pn.id}" type="text" data-pid="${pn.id}" data-k="others" value="${esc(pn.others || '')}" placeholder="3 masked gang thugs with pipes">
       <label class="f" for="s-${pn.id}">Camera shot</label>
       <select id="s-${pn.id}" data-pid="${pn.id}" data-k="shot">${SHOTS.map(s => `<option value="${s[0]}" ${pn.shot === s[0] ? 'selected' : ''}>${esc(s[1])}</option>`).join('')}</select>
       <label class="f">Speech bubbles <small>(up to 4 show per panel)</small></label>
