@@ -748,26 +748,23 @@ VIEWS.character = async ({ id, cid }, tok) => {
   const existing = cid && p.characters.find(c => c.id === cid);
   const c = existing ? { ...existing } : { id: 'c_' + uid(), name: '', desc: '', seed: rseed(), portrait: null };
   if (c.desc == null) c.desc = [charLook(c), c.personality].filter(Boolean).join('. ');
-  c.text = c.name ? `${c.name}: ${c.desc}` : c.desc;
-  // One box: "Name: description". Without a colon the old name (or a default) is kept.
-  const parse = () => { const m = c.text.match(/^\s*([^:\n]{1,40}):\s*([\s\S]*)$/);
-    if (m) { c.name = m[1].trim(); c.desc = m[2].trim(); } else { c.desc = c.text.trim(); if (!c.name) c.name = 'Character ' + (p.characters.length + (existing ? 0 : 1)); } };
   frame(existing ? (c.name || 'Character') : 'New character', `
     <div class="row" style="align-items:flex-start;flex-wrap:nowrap"><img class="portrait" id="por" alt="Portrait" ${c.portrait ? '' : 'hidden'}><div class="portrait" id="porph" ${c.portrait ? 'hidden' : ''} style="display:grid;place-items:center;font-size:13px;text-align:center;padding:8px" >No portrait yet</div>
       <div class="grow"><p class="small muted" style="margin-top:0">Your description is added to every panel this character is in, so they look the same through the whole manga. The drawing always shows them full body, head to toe, so you can check the whole outfit.</p>
       <button class="btn wide" data-act="portrait" id="pbtn">${ICON.brush} ${c.portrait ? 'Redraw portrait' : 'Draw portrait'}</button></div></div>
-    <label class="f" for="ch-desc">Description <small>(start with the name and a colon, then looks, then personality)</small></label>
-    <textarea id="ch-desc" data-k="text" style="min-height:240px" placeholder="Mira: young woman, slim. Messy shoulder-length teal hair, warm brown eyes, freckles. Oversized yellow raincoat over a black hoodie, ripped jeans, red sneakers. Cheerful, reckless and loyal; a street courier who knows every shortcut in the city.">${esc(c.text)}</textarea>
+    <label class="f" for="ch-name">Name</label><input id="ch-name" type="text" data-k="name" value="${esc(c.name)}" placeholder="Mira">
+    <label class="f" for="ch-desc">Description <small>(looks first: hair, eyes, body, outfit - then personality)</small></label>
+    <textarea id="ch-desc" data-k="desc" style="min-height:240px" placeholder="Young woman, slim. Messy shoulder-length teal hair, warm brown eyes, freckles. Oversized yellow raincoat over a black hoodie, ripped jeans, red sneakers. Cheerful, reckless and loyal; a street courier who knows every shortcut in the city.">${esc(c.desc)}</textarea>
     <p class="small muted" id="desc-count"></p>
     ${existing ? `<details class="adv"><summary>More</summary><button class="btn wide" data-act="delc">${ICON.trash} Delete character</button></details>` : ''}`,
     `<button class="btn red" data-act="savec">Save character</button>`);
   if (c.portrait) loadImg(c.portrait).then(x => { if (x && live(tok)) $('#por').src = x.src; });
-  const count = () => { parse(); const n = c.desc.trim().length; $('#desc-count').textContent = n > 700 ? `${n} characters - only the first 700 are sent to the art AI, so put the look first.` : ''; };
-  MAIN.oninput = e => { const k = e.target.dataset.k; if (!k) return; c[k] = e.target.value; if (k === 'text') count(); };
+  const count = () => { const n = c.desc.trim().length; $('#desc-count').textContent = n > 700 ? `${n} characters - only the first 700 are sent to the art AI, so put the look first.` : ''; };
+  MAIN.oninput = e => { const k = e.target.dataset.k; if (!k) return; c[k] = e.target.value; if (k === 'desc') count(); };
   count();
-  const commit = () => { parse(); const { text, ...rec } = c; const i = p.characters.findIndex(x => x.id === c.id); if (i < 0) p.characters.push(rec); else p.characters[i] = rec; save(p, true); };
+  const commit = () => { const rec = { ...c, name: c.name.trim(), desc: c.desc.trim() }; const i = p.characters.findIndex(x => x.id === c.id); if (i < 0) p.characters.push(rec); else p.characters[i] = rec; save(p, true); };
   ACT.portrait = async t => {
-    parse(); if (!charLook(c)) return toast('Write a description first');
+    if (!charLook(c)) return toast('Write a description first');
     t.disabled = true; t.innerHTML = '<span class="spin"></span> Drawing…';
     try {
       const st = styleOf(p); const { w, h } = sizeFor(2 / 3);
@@ -781,7 +778,7 @@ VIEWS.character = async ({ id, cid }, tok) => {
     } catch (e) { toast(e.message, 4500); }
     if (live(tok)) { t.disabled = false; t.innerHTML = ICON.brush + ' Redraw portrait'; }
   };
-  ACT.savec = () => { parse(); if (!c.desc) { toast('Write a description first'); $('#ch-desc').focus(); return; } commit(); back(); toast(`${c.name} saved`); };
+  ACT.savec = () => { if (!c.name.trim()) { toast('Give the character a name'); $('#ch-name').focus(); return; } commit(); back(); toast(`${c.name} saved`); };
   ACT.delc = async () => {
     if (!confirm(`Delete ${c.name || 'this character'}?`)) return;
     p.characters = p.characters.filter(x => x.id !== c.id); dropImage(existing.portrait);
