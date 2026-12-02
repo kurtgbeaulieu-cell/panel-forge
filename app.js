@@ -42,7 +42,8 @@ const DEFAULTS = {
   base: 768, negExtra: '',
   textEngine: 'pollinations',   // 'pollinations' | 'ollama' | 'off'
   ollamaModel: 'llama3.1',
-  adult: false,                 // Adult (18+) mode: adults-only safeguards are always on with it
+  adult: false,
+  charRef: true, cnModel: '', cnModule: 'InsightFace+CLIP-H (IPAdapter)', cnWeight: 0.7, // character reference (laptop, ControlNet IP-Adapter)                 // Adult (18+) mode: adults-only safeguards are always on with it
 };
 let S = { ...DEFAULTS };
 try { Object.assign(S, JSON.parse(localStorage.getItem('pf-settings') || '{}')); } catch (e) {}
@@ -352,15 +353,22 @@ async function readError(r) {
   return `${r.status}: ${String(t).slice(0, 160)}`;
 }
 let lastPoll = 0;
-async function genImage({ prompt, negative, w, h, seed }, onWait) {
+async function genImage({ prompt, negative, w, h, seed, refs }, onWait) {
   if (S.adult) { adultCheck(prompt); if (/\bchibi\b/i.test(prompt)) throw new Error('Adult mode does not allow the Chibi style - pick another art style for this manga.'); prompt = ADULT_POS + ', ' + prompt; }
   if (S.engine === 'sd' && SERVER) {
     const body = { prompt, negative_prompt: negative, steps: +S.sdSteps, cfg_scale: +S.sdCfg, width: w, height: h, seed,
       sampler_name: S.sdSampler || undefined, batch_size: 1, n_iter: 1 };
     if (S.sdScheduler) body.scheduler = S.sdScheduler;
     if (S.sdModel) { body.override_settings = { sd_model_checkpoint: S.sdModel }; body.override_settings_restore_afterwards = false; }
+    // Character reference: each character's drawing guides their face/hair/look; pose, action and clothing follow the prompt.
+    if (refs && refs.length && S.charRef && S.cnModel) {
+      const wgt = clamp(+S.cnWeight || 0.7, 0.1, 1.5) * (refs.length > 1 ? 0.85 : 1);
+      body.alwayson_scripts = { controlnet: { args: refs.slice(0, 3).map(img => ({ enabled: true, image: img, module: S.cnModule || 'InsightFace+CLIP-H (IPAdapter)',
+        model: S.cnModel, weight: wgt, guidance_start: 0, guidance_end: 0.85, resize_mode: 'Crop and Resize', control_mode: 'Balanced', pixel_perfect: false, processor_res: 512 })) } };
+    }
     const r = await fetch('/sd/sdapi/v1/txt2img', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-    if (!r.ok) throw new Error(r.status === 502 ? 'Stable Diffusion is not running on the laptop (start it with --api)' : 'Stable Diffusion error ' + await readError(r));
+    if (!r.ok) throw new Error(r.status === 502 ? 'Stable Diffusion is not running on the laptop (start it with --api)'
+      : (body.alwayson_scripts ? 'Character reference failed - check the ControlNet model in Settings, or turn Character reference off. ' : 'Stable Diffusion error ') + await readError(r));
     const j = await r.json(); if (!j.images || !j.images[0]) throw new Error('Stable Diffusion returned no image');
     return (await fetch('data:image/png;base64,' + j.images[0])).blob();
   }
@@ -431,6 +439,16 @@ function castText(proj) {
 
 /* jobs: panel id -> status text, so re-renders keep spinners */
 const JOBS = new Map();
+// Drawings of the characters in this panel, as base64 (laptop mode only).
+async function charRefs(proj, pn) {
+  if (!(SERVER && S.engine === 'sd' && S.charRef && S.cnModel)) return [];
+  const out = [];
+  for (const id of pn.chars) {
+    const c = proj.characters.find(x => x.id === id); if (!c || !c.portrait) continue;
+    const b = await DB.getImage(c.portrait); if (b) out.push((await blobToData(b)).split(',')[1]);
+  }
+  return out;
+}
 async function drawPanel(proj, page, pn, refresh) {
   if (JOBS.has(pn.id)) return;
   if (!pn.desc.trim() && !pn.chars.length) { toast('Describe the panel first (what we see)'); return; }
@@ -439,7 +457,8 @@ async function drawPanel(proj, page, pn, refresh) {
   const { w, h } = sizeFor(box.w / box.h);
   JOBS.set(pn.id, 'Drawing…'); refresh && refresh();
   try {
-    const blob = await genImage({ prompt: panelPrompt(proj, pn), negative: negPrompt(proj, pn), w, h, seed: pn.seed },
+    const refs = await charRefs(proj, pn);
+    const blob = await genImage({ prompt: panelPrompt(proj, pn), negative: negPrompt(proj, pn), w, h, seed: pn.seed, refs },
       s => { JOBS.set(pn.id, `Waiting ${s}s (free-tier limit)…`); refresh && refresh(); });
     const old = pn.img; pn.img = await setImage(blob); save(proj, true); dropImage(old);
   } catch (e) { toast(e.message || 'Drawing failed', 4500); }
@@ -920,7 +939,15 @@ VIEWS.settings = async () => {
         <div><label class="f" for="s-steps">Steps</label><input id="s-steps" type="number" min="4" max="80" data-s="sdSteps" value="${S.sdSteps}"></div>
         <div><label class="f" for="s-cfg">CFG</label><input id="s-cfg" type="number" min="1" max="20" step="0.5" data-s="sdCfg" value="${S.sdCfg}"></div></div>
       <label class="f" for="s-samp">Sampler</label><input id="s-samp" type="text" data-s="sdSampler" value="${esc(S.sdSampler)}">
-      <label class="f" for="s-sch">Scheduler <small>(blank on old AUTOMATIC1111)</small></label><input id="s-sch" type="text" data-s="sdScheduler" value="${esc(S.sdScheduler)}"></div>` : ''}
+      <label class="f" for="s-sch">Scheduler <small>(blank on old AUTOMATIC1111)</small></label><input id="s-sch" type="text" data-s="sdScheduler" value="${esc(S.sdScheduler)}"></div>
+    <div class="card"><h3>Character reference</h3>
+      <p class="small muted" style="margin-top:0">Uses each character's drawing in every panel they're in, so their face, hair and look stay the same. Pose, action and clothing still follow the scene. Needs ControlNet with an IP-Adapter model on the laptop (a "plus face" or "FaceID" model keeps the face but lets outfits change).</p>
+      <label class="row small" style="min-height:44px"><input type="checkbox" id="s-cref" ${S.charRef ? 'checked' : ''} style="width:22px;height:22px"> Use character drawings in panels</label>
+      <label class="f" for="s-cnm">IP-Adapter model</label><select id="s-cnm" data-s="cnModel"><option value="">(choose - tap Find)</option>${S.cnModel ? `<option selected value="${esc(S.cnModel)}">${esc(S.cnModel)}</option>` : ''}</select>
+      <label class="f" for="s-cnp">Preprocessor</label><select id="s-cnp" data-s="cnModule"><option selected value="${esc(S.cnModule)}">${esc(S.cnModule)}</option></select>
+      <button class="btn" data-act="cnfind" style="margin-top:8px">Find IP-Adapter models on laptop</button>
+      <label class="f" for="s-cnw">Strength <small>(higher = closer to the drawing, lower = more freedom to change pose/outfit)</small></label>
+      <input id="s-cnw" type="number" min="0.1" max="1.5" step="0.05" data-s="cnWeight" value="${S.cnWeight}"></div>` : ''}
     <div class="card"><h3>Picture size</h3>
       <label class="f" for="s-base">Detail level</label><select id="s-base" data-s="base">${[[512, 'Fast (512 - SD 1.5 models)'], [768, 'Balanced (768)'], [1024, 'High (1024 - SDXL / Flux)']].map(([v, l]) => `<option value="${v}" ${+S.base === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
       <label class="f" for="s-neg">Always avoid <small>(added to negative prompt)</small></label><input id="s-neg" type="text" data-s="negExtra" value="${esc(S.negExtra)}" placeholder="e.g. extra limbs, cropped head"></div>
@@ -939,6 +966,22 @@ VIEWS.settings = async () => {
   };
   ACT.eng = t => { S.engine = t.dataset.v; saveSettings(); $$('[data-act=eng]').forEach(x => x.setAttribute('aria-pressed', x.dataset.v === S.engine)); };
   ACT.txt = t => { S.textEngine = t.dataset.v; saveSettings(); $$('[data-act=txt]').forEach(x => x.setAttribute('aria-pressed', x.dataset.v === S.textEngine)); };
+  if ($('#s-cref')) $('#s-cref').onchange = e => { S.charRef = e.target.checked; saveSettings(); };
+  ACT.cnfind = async () => {
+    try {
+      const [mr, pr] = await Promise.all([fetch('/sd/controlnet/model_list'), fetch('/sd/controlnet/module_list')]);
+      if (!mr.ok) throw 0;
+      const models = ((await mr.json()).model_list || []).filter(m => m && m !== 'None');
+      const ip = models.filter(m => /ip.?adapter/i.test(m));
+      const mods = pr.ok ? ((await pr.json()).module_list || []).filter(m => /ip.?adapter/i.test(m)) : [];
+      $('#s-cnm').innerHTML = '<option value="">(off)</option>' + (ip.length ? ip : models).map(m => `<option value="${esc(m)}" ${m === S.cnModel ? 'selected' : ''}>${esc(m)}</option>`).join('');
+      if (mods.length) $('#s-cnp').innerHTML = mods.map(m => `<option value="${esc(m)}" ${m === S.cnModule ? 'selected' : ''}>${esc(m)}</option>`).join('');
+      if (!S.cnModel && ip[0]) { S.cnModel = ip[0]; $('#s-cnm').value = ip[0]; }
+      if (mods.length && !mods.includes(S.cnModule)) { S.cnModule = mods.find(m => /insightface|face/i.test(m)) || mods[0]; $('#s-cnp').value = S.cnModule; }
+      saveSettings();
+      toast(ip.length ? `${plural(ip.length, 'IP-Adapter model')} found` : 'No IP-Adapter models found - add one to the ControlNet models folder');
+    } catch (e) { toast('Could not reach ControlNet on the laptop. Is Forge running with --api?', 4500); }
+  };
   ACT.models = async () => {
     try {
       const r = await fetch('/sd/sdapi/v1/sd-models'); if (!r.ok) throw 0; const list = await r.json();

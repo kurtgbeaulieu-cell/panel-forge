@@ -36,3 +36,9 @@ in the new one tap **Restore a backup file** on the home screen.
 Settings > **Adult mode**. For adult manga with adult characters only:
 every image and story prompt states that all characters are adults (25+), child-like terms are added to the negative prompt,
 and anything involving minors, teens or school settings is blocked, along with the Chibi style.
+
+## Character reference (laptop mode)
+Each character's drawing is sent with every panel they appear in, so their face, hair and look stay the same while
+pose, action and clothing follow the scene. Needs ControlNet (built into Forge) and an **IP-Adapter** model in its
+ControlNet models folder - a "plus face" or "FaceID" model keeps the face but lets outfits change.
+In the app: Settings > Character reference > **Find IP-Adapter models on laptop**. Lower *Strength* gives more freedom to change pose/outfit.
