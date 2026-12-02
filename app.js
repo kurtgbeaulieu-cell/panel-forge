@@ -360,9 +360,9 @@ async function genText(prompt) {
   const auth = S.pollKey ? { Authorization: 'Bearer ' + S.pollKey } : {};
   const tries = [
     async m => { const r = await fetch(API().gen + 'v1/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json', ...auth },
-      body: JSON.stringify(m ? { model: m, messages } : { messages }) }); return [r, r.ok ? ((await r.json()).choices?.[0]?.message?.content || '') : null]; },
+      body: JSON.stringify(m ? { model: m, messages, temperature: 0.4 } : { messages, temperature: 0.4 }) }); return [r, r.ok ? ((await r.json()).choices?.[0]?.message?.content || '') : null]; },
     async m => { const r = await fetch(API().gen + 'text', { method: 'POST', headers: { 'Content-Type': 'application/json', ...auth },
-      body: JSON.stringify(m ? { model: m, messages } : { messages }) }); return [r, r.ok ? await r.text() : null]; },
+      body: JSON.stringify(m ? { model: m, messages, temperature: 0.4 } : { messages, temperature: 0.4 }) }); return [r, r.ok ? await r.text() : null]; },
   ];
   const plan = [[0, MODEL], [0, null], [1, MODEL]];
   if (!S.pollKey) plan.push([2, 'openai-fast'], [2, 'openai']);
@@ -602,20 +602,35 @@ async function planChapter(p, ci) {
   const prev = p.chapters.slice(0, ci).map((x, i) => `Chapter ${i + 1}: ${x.summary || x.title}`).join('\n');
   const notes = c.summary.trim();
   const txt = await genText(`You are a manga writer. Manga: "${p.title}". Genre: ${p.genre || 'any'}. Story idea: ${p.synopsis || 'surprise me'}.
-Characters:\n${castText(p)}\n${prev ? 'Earlier chapters:\n' + prev + '\n' : ''}${notes ? `The author's notes for this chapter (keep every event and detail, expand them into a fuller plan):\n${notes}\n` : ''}Write a plan for chapter ${ci + 1} of ${p.chapters.length}, which has ${c.pages.length} pages. Give a short chapter title on the first line, then 5-9 sentences of what happens, paced across the pages. Plain text only.`);
+Characters:\n${castText(p)}\n${prev ? 'Earlier chapters:\n' + prev + '\n' : ''}${notes ? `The author's notes for this chapter:\n${notes}\n` : ''}Write a page-by-page plan for chapter ${ci + 1} of ${p.chapters.length}, which has exactly ${c.pages.length} pages.
+STRICT RULES:
+- ${notes ? "Follow the author's notes exactly: keep every event, in the same order, and do not change what happens, who does it, or how it ends." : 'Continue the story idea and earlier chapters naturally.'}
+- Do NOT add new major events, twists, deaths, romances, flashbacks, powers or reveals that are not in the notes. Only add small connecting moments (reactions, setting, quiet beats) to fill the pages.
+- Only use the characters listed above. Do not invent new named characters; unnamed background people (guards, crowd) are fine.
+- Keep each character's personality as described.
+Format, plain text only:
+Line 1: a short chapter title.
+Then exactly ${c.pages.length} lines, one per page: "Page 1: ...", "Page 2: ..." - each 1-2 sentences saying what happens on that page.`);
   const lines = txt.trim().split('\n').filter(Boolean);
-  if (lines.length > 1) { c.title = lines[0].replace(/^(chapter\s*\d+\s*[:\-–]\s*)|[*#"]/gi, '').trim().slice(0, 60) || c.title; c.summary = lines.slice(1).join(' ').trim(); }
+  if (lines.length > 1) { c.title = lines[0].replace(/^(chapter\s*\d+\s*[:\-–]\s*)|[*#"]/gi, '').trim().slice(0, 60) || c.title; c.summary = lines.slice(1).map(l => l.replace(/[*#]/g, '').trim()).join('\n').trim(); }
   else c.summary = txt.trim();
 }
 async function writePage(p, ci, pi) {
   const c = p.chapters[ci], pg = c.pages[pi];
+  const bm = (c.summary || '').match(new RegExp('^\\s*page\\s*' + (pi + 1) + '\\s*[:.\\-–]\\s*(.+)$', 'im')); const beat = bm ? bm[1].trim() : '';
   const prevPg = c.pages[pi - 1];
   const prevTxt = prevPg ? prevPg.panels.map((x, i) => `Panel ${i + 1}: ${x.desc} ${x.bubbles.map(b => '"' + b.text + '"').join(' ')}`).join('\n') : '(this is the first page of the chapter)';
   const txt = await genText(`You are a manga writer. Write page ${pi + 1} of ${c.pages.length} of chapter ${ci + 1} ("${c.title}") of the manga "${p.title}".
 Genre: ${p.genre || 'any'}. Story idea: ${p.synopsis || 'surprise me'}.
 Chapter plan: ${c.summary || '(none - continue the story naturally)'}
+${beat ? `THIS PAGE (page ${pi + 1}) must show exactly this and nothing more: ${beat}` : ''}
 Characters:\n${castText(p)}
 Previous page:\n${prevTxt}
+STRICT RULES:
+- Show only what the plan says happens on this page. Do not jump ahead to events of later pages and do not add new events, twists or reveals.
+- Only use the characters listed above, by their exact names. Do not invent new named characters; unnamed background people are fine.
+- Never change a character's looks, outfit or personality from their description.
+- Panel descriptions must be visual: what the camera sees (who, pose, action, expression, setting). No inner thoughts or backstory in descriptions.
 Write exactly ${pg.panels.length} panels. Keep dialogue short like real manga (max 15 words per bubble, 0-2 bubbles per panel).
 Reply with ONLY this JSON and nothing else:
 {"panels":[{"description":"what is visible in the panel, 1-2 sentences, describe action, setting and expressions","shot":"one of: ${SHOTS.slice(1).map(s => s[1]).join(', ')}","characters":["exact character names in the panel"],"dialogue":[{"speaker":"name or Narrator","text":"...","type":"speech|thought|shout|narration"}]}]}`);
