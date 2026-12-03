@@ -81,10 +81,29 @@ const DB = (() => {
     getImage: id => tx('images', 'readonly', (os, m) => os ? os.get(id) : m.get(id)),
     putImage: (id, blob) => tx('images', 'readwrite', (os, m) => os ? os.put(blob, id) : void m.set(id, blob)),
     delImage: id => tx('images', 'readwrite', (os, m) => os ? os.delete(id) : void m.delete(id)),
+    imageKeys: () => tx('images', 'readonly', (os, m) => os ? os.getAllKeys() : [...m.keys()]).then(a => a || []),
   };
 })();
 
 const PROJ = new Map();     // id -> project (loaded copy)
+const UNDO = {};             // project id -> [{ label, json }] (this session only)
+function snap(p, label) {
+  if (!p) return; const st = UNDO[p.id] = UNDO[p.id] || [];
+  const json = JSON.stringify(p); if (st.length && st[st.length - 1].json === json) return;
+  st.push({ label, json, at: Date.now() }); if (st.length > 25) st.shift(); updUndo();
+}
+function curProj() { const cur = stack[stack.length - 1]; return cur && cur.params && cur.params.id && PROJ.get(cur.params.id); }
+function updUndo() { const p = curProj(); const b = $('#undobtn'); if (b) b.hidden = !(p && UNDO[p.id] && UNDO[p.id].length); }
+async function undo() {
+  const p = curProj(); const st = p && UNDO[p.id]; if (!st || !st.length) return toast('Nothing to undo');
+  const { label, json } = st.pop(); const old = JSON.parse(json);
+  Object.keys(p).forEach(k => delete p[k]); Object.assign(p, old);
+  await save(p, true); updUndo(); show(); toast('Undone: ' + label);
+}
+// Typing: one undo step per editing burst.
+let lastTypeSnap = 0;
+document.addEventListener('focusin', e => { if (!e.target.matches || !e.target.matches('#main input[type=text], #main textarea')) return;
+  const p = curProj(); if (p && Date.now() - lastTypeSnap > 4000) { lastTypeSnap = Date.now(); snap(p, 'text edit'); } });
 const saveTimers = {};
 function save(p, now) {
   p.updated = Date.now();
@@ -109,7 +128,15 @@ function loadImg(id) {
   return imgCache.get(id);
 }
 async function setImage(blob) { const id = 'img_' + uid(); await DB.putImage(id, blob); return id; }
-async function dropImage(id) { if (!id) return; imgCache.delete(id); try { await DB.delImage(id); } catch (e) {} }
+// Art is never deleted right away (so Undo and art history can bring it back).
+// Images no manga uses any more are cleaned up the next time the app starts.
+async function dropImage(id) {}
+async function gcImages() {
+  try {
+    const used = new Set(); for (const p of PROJ.values()) imagesIn(p).forEach(i => used.add(i));
+    for (const k of await DB.imageKeys()) if (!used.has(k)) await DB.delImage(k);
+  } catch (e) {}
+}
 
 /* ============ manga building blocks ============ */
 const STYLES = [
@@ -149,13 +176,18 @@ const LAYOUTS = {
 const LIMITS = { chapters: [1, 50], pages: [1, 60], panels: [1, 9] };
 const styleOf = p => STYLES.find(s => s.id === p.style) || STYLES[0];
 
+// Put new art on a panel; the old art goes into its history (last 5 kept).
+function setPanelArt(pn, id) {
+  if (pn.img) pn.hist = [pn.img, ...(pn.hist || []).filter(x => x !== pn.img)].slice(0, 5);
+  pn.img = id;
+}
 const newPanel = () => ({ id: uid(), desc: '', shot: 'auto', chars: [], bubbles: [], img: null, seed: rseed(), lock: false, extra: '', others: '', outfit: '' });
 const newPage = n => ({ id: uid(), layout: 0, panels: Array.from({ length: n }, newPanel) });
 const newChapter = (i, pages, panels) => ({ id: uid(), title: `Chapter ${i + 1}`, summary: '', pages: Array.from({ length: pages }, () => newPage(panels)) });
 
 function imagesIn(p) {
   const ids = [];
-  p.chapters.forEach(c => c.pages.forEach(pg => pg.panels.forEach(x => x.img && ids.push(x.img))));
+  p.chapters.forEach(c => c.pages.forEach(pg => pg.panels.forEach(x => { x.img && ids.push(x.img); (x.hist || []).forEach(h => ids.push(h)); })));
   p.characters.forEach(c => c.portrait && ids.push(c.portrait));
   return ids;
 }
@@ -209,21 +241,30 @@ function wrapText(ctx, text, maxW) {
 }
 
 function drawBubble(ctx, b, box, slot) {
-  if (!b.text || !b.text.trim()) return;
-  const fs = clamp(box.w / 15, 17, 26), lh = fs * 1.18;
+  if (!b.text || !b.text.trim()) return null;
+  const fs = clamp(box.w / 15, 17, 26) * clamp(+b.size || 1, 0.5, 2.2), lh = fs * 1.18;
   const narr = b.kind === 'narration';
   ctx.font = `700 ${fs}px "Comic Neue", "Comic Sans MS", Arial, sans-serif`;
   const maxW = Math.max(120, box.w * (narr ? 0.6 : 0.46));
   const lines = wrapText(ctx, narr ? b.text : b.text.toUpperCase(), maxW);
   const tw = Math.max(...lines.map(l => ctx.measureText(l).width)), th = lines.length * lh;
-  const top = slot[0] === 't', left = slot[1] === 'l';
+  let top = slot[0] === 't'; const left = slot[1] === 'l';
   let rx, ry, cx, cy;
   if (narr) { rx = tw / 2 + 12; ry = th / 2 + 9; } else { rx = tw / 2 + fs * 1.05; ry = th / 2 + fs * 0.85; }
   rx = Math.min(rx, box.w / 2 - 8); ry = Math.min(ry, box.h / 2 - 8);
   cx = left ? box.x + 10 + rx : box.x + box.w - 10 - rx;
   cy = top ? box.y + 10 + ry : box.y + box.h - 10 - ry;
+  if (b.px != null) { // moved by hand (stored as a fraction of the panel)
+    const fx = (narr ? 1 : b.kind === 'shout' ? 1.24 : 1) * rx + 6, fy = (narr ? 1 : b.kind === 'shout' ? 1.24 : 1) * ry + 6;
+    cx = fx * 2 >= box.w ? box.x + box.w / 2 : clamp(box.x + b.px * box.w, box.x + fx, box.x + box.w - fx);
+    cy = fy * 2 >= box.h ? box.y + box.h / 2 : clamp(box.y + b.py * box.h, box.y + fy, box.y + box.h - fy);
+    top = cy < box.y + box.h / 2;
+  }
   ctx.save(); ctx.lineWidth = 3; ctx.strokeStyle = '#000'; ctx.fillStyle = '#fff'; ctx.lineJoin = 'round';
-  const pcx = box.x + box.w / 2, pcy = box.y + box.h / 2;
+  let pcx = box.x + box.w / 2, pcy = box.y + box.h / 2;
+  // tail tip: aimed by hand, or a default pointing into the panel
+  let tipX = cx + (pcx - cx) * 0.35, tipY = top ? cy + ry + fs * 1.5 : cy - ry - fs * 1.5;
+  if (b.tx != null) { tipX = box.x + clamp(b.tx, 0.02, 0.98) * box.w; tipY = box.y + clamp(b.ty, 0.02, 0.98) * box.h; pcx = tipX; pcy = tipY; }
   if (narr) {
     ctx.fillRect(cx - rx, cy - ry, rx * 2, ry * 2); ctx.strokeRect(cx - rx, cy - ry, rx * 2, ry * 2);
   } else if (b.kind === 'shout') {
@@ -248,15 +289,18 @@ function drawBubble(ctx, b, box, slot) {
       ctx.beginPath(); ctx.arc(cx + dx / d * ry * k * 1.4, cy + dy / d * ry * k * 1.4 + (top ? ry * .2 : -ry * .2), fs * r * 1.6, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
     });
   } else {
-    const ty = top ? cy + ry * 0.7 : cy - ry * 0.7;
-    const tipX = cx + (pcx - cx) * 0.35, tipY = top ? cy + ry + fs * 1.5 : cy - ry - fs * 1.5;
+    const a = Math.atan2((tipY - cy) / ry, (tipX - cx) / rx); // where the tail leaves the ellipse
+    const bx = cx + Math.cos(a) * rx * 0.8, by = cy + Math.sin(a) * ry * 0.8;
+    const nx = -Math.sin(a), ny = Math.cos(a), hw = fs * 0.6;
     ctx.beginPath(); ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
-    ctx.beginPath(); ctx.moveTo(cx - fs * 0.6, ty); ctx.lineTo(tipX, tipY); ctx.lineTo(cx + fs * 0.6, ty); ctx.fill(); ctx.stroke();
-    ctx.beginPath(); ctx.moveTo(cx - fs * 0.6 + 2, ty - 1); ctx.lineTo(cx + fs * 0.6 - 2, ty - 1); ctx.lineWidth = 5; ctx.strokeStyle = '#fff'; ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(bx + nx * hw, by + ny * hw); ctx.lineTo(tipX, tipY); ctx.lineTo(bx - nx * hw, by - ny * hw); ctx.fill(); ctx.stroke();
+    ctx.beginPath(); ctx.ellipse(cx, cy, rx - 1.5, ry - 1.5, 0, 0, Math.PI * 2); ctx.fill();
   }
   ctx.fillStyle = '#000'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
   lines.forEach((l, i) => ctx.fillText(l, cx, cy - th / 2 + lh * (i + 0.5)));
   ctx.restore();
+  const tail = b.kind === 'speech' || b.kind === 'thought' || !b.kind;
+  return { cx, cy, rx: narr ? rx : rx * (b.kind === 'shout' ? 1.24 : 1), ry: narr ? ry : ry * (b.kind === 'shout' ? 1.24 : 1), tipX: tail ? tipX : null, tipY: tail ? tipY : null };
 }
 
 let fontsReady = null;
@@ -269,6 +313,7 @@ async function renderPage(canvas, proj, page, scale = 1, placeholders = true) {
   ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, PW, PH);
   const boxes = layoutBoxes(page.panels.length, page.layout, proj.rtl);
   const slots = proj.rtl ? ['tr', 'bl', 'tl', 'br'] : ['tl', 'br', 'tr', 'bl'];
+  const hits = []; canvas._hits = hits; // bubble positions, for moving them by hand
   page.panels.forEach((pn, i) => {
     const b = boxes[i]; const im = imgs[i];
     ctx.save(); ctx.beginPath(); ctx.rect(b.x, b.y, b.w, b.h); ctx.clip();
@@ -280,7 +325,7 @@ async function renderPage(canvas, proj, page, scale = 1, placeholders = true) {
       ctx.fillStyle = '#b9b6ad'; ctx.font = '400 64px "Dela Gothic One", Arial'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
       ctx.fillText(String(i + 1), b.x + b.w / 2, b.y + b.h / 2);
     }
-    pn.bubbles.slice(0, 4).forEach((bb, k) => drawBubble(ctx, bb, b, slots[k]));
+    pn.bubbles.slice(0, 4).forEach((bb, k) => { const g = drawBubble(ctx, bb, b, slots[k]); if (g) hits.push({ i, k, box: b, ...g }); });
     ctx.restore();
     ctx.lineWidth = 5; ctx.strokeStyle = '#000'; ctx.strokeRect(b.x, b.y, b.w, b.h);
   });
@@ -488,7 +533,7 @@ async function fixSpot(proj, pn, refresh) {
     if (!r.ok) throw new Error(r.status === 502 ? 'Stable Diffusion is not running on the laptop' : 'Stable Diffusion error ' + await readError(r));
     const j = await r.json(); if (!j.images || !j.images[0]) throw new Error('Stable Diffusion returned no image');
     const nb = await (await fetch('data:image/png;base64,' + j.images[0])).blob();
-    const old = pn.img; pn.img = await setImage(nb); await save(proj, true); dropImage(old); toast('Spot fixed');
+    snap(proj, 'fix a spot'); setPanelArt(pn, await setImage(nb)); await save(proj, true); toast('Spot fixed');
   } catch (e) { toast(e.message || 'Fix failed', 4500); }
   JOBS.delete(pn.id); refresh && refresh();
 }
@@ -531,7 +576,7 @@ async function drawVariants(proj, page, pn, refresh) {
   const i = await new Promise(res => ov.onclick = e => { const b = e.target.closest('[data-i]'); if (b) res(+b.dataset.i); });
   ov.remove(); urls.forEach(u => URL.revokeObjectURL(u));
   if (i < 0) return;
-  const old = pn.img; pn.img = await setImage(out[i].blob); pn.seed = out[i].seed; await save(proj, true); dropImage(old);
+  snap(proj, 'pick version'); setPanelArt(pn, await setImage(out[i].blob)); pn.seed = out[i].seed; await save(proj, true);
   refresh && refresh(); toast('Version ' + (i + 1) + ' kept');
 }
 async function drawPanel(proj, page, pn, refresh) {
@@ -545,7 +590,7 @@ async function drawPanel(proj, page, pn, refresh) {
     const refs = await charRefs(proj, pn);
     const blob = await genImage({ prompt: panelPrompt(proj, pn), negative: negPrompt(proj, pn), w, h, seed: pn.seed, refs },
       s => { JOBS.set(pn.id, `Waiting ${s}s (free-tier limit)…`); refresh && refresh(); });
-    const old = pn.img; pn.img = await setImage(blob); save(proj, true); dropImage(old);
+    const nid = await setImage(blob); snap(proj, 'redraw panel'); setPanelArt(pn, nid); save(proj, true);
   } catch (e) { toast(e.message || 'Drawing failed', 4500); }
   JOBS.delete(pn.id); refresh && refresh();
 }
@@ -561,6 +606,7 @@ function nav(name, params = {}, replace) {
 function back() { if (stack.length > 1) history.back(); }
 window.addEventListener('popstate', () => { if (stack.length > 1) { stack.pop(); show(); } });
 $('#back').onclick = back;
+$('#undobtn').onclick = undo;
 $('#savebtn').onclick = async () => {
   const cur = stack[stack.length - 1]; const p = cur && cur.params && cur.params.id && getProj(cur.params.id);
   const a = document.activeElement; if (a && a.blur && MAIN.contains(a)) a.blur(); // commit the field being typed in
@@ -579,7 +625,7 @@ function frame(title, html, bar = '') {
   MAIN.innerHTML = html; BAR.innerHTML = bar ? `<div class="bar">${bar}</div>` : '';
 }
 async function show() {
-  const tok = ++viewToken; ACT = {};
+  const tok = ++viewToken; ACT = {}; setTimeout(updUndo, 0);
   const cur = stack[stack.length - 1]; window.scrollTo(0, 0);
   const V = VIEWS[cur.name] || VIEWS.home;
   try { await V(cur.params, tok); } catch (e) { console.error(e); frame('Oops', `<div class="card">Something went wrong: ${esc(e.message)}</div>`); }
@@ -692,7 +738,7 @@ VIEWS.wizard = async ({ id }) => {
       nav('project', { id: p.id, tab: 'characters', fresh: true }, true); toast('Manga created - now add your characters');
       return;
     }
-    const p = editing; let lostArt = 0;
+    const p = editing; snap(p, 'edit setup'); let lostArt = 0;
     const cut = [];
     if (d.chapters < p.chapters.length) cut.push(...p.chapters.slice(d.chapters));
     cut.forEach(c => c.pages.forEach(pg => pg.panels.forEach(x => x.img && lostArt++)));
@@ -824,14 +870,14 @@ VIEWS.chapter = async ({ id, ci }, tok) => {
   for (const el of $$('[data-oc]')) el.oninput = e => { c.outfits = c.outfits || {}; c.outfits[e.target.dataset.oc] = e.target.value; save(p); };
   ACT.page = t => nav('page', { id, ci, pi: +t.dataset.i });
   ACT.read = () => openReader(p, ci);
-  ACT.addpage = () => { c.pages.push(newPage(p.panelsPerPage || 5)); save(p); show(); };
+  ACT.addpage = () => { snap(p, 'add page'); c.pages.push(newPage(p.panelsPerPage || 5)); save(p); show(); };
   ACT.delchap = async () => {
     if (p.chapters.length < 2) return toast('A manga needs at least one chapter');
     if (!confirm(`Delete ${c.title} and its art?`)) return;
-    c.pages.forEach(pg => pg.panels.forEach(x => dropImage(x.img))); p.chapters.splice(ci, 1); await save(p, true); back();
+    snap(p, 'delete chapter'); p.chapters.splice(ci, 1); await save(p, true); back(); toast('Chapter deleted - tap Undo to bring it back', 4000);
   };
   ACT.plan = async t => {
-    t.disabled = true; t.innerHTML = '<span class="spin"></span> Writing…';
+    snap(p, 'chapter plan'); t.disabled = true; t.innerHTML = '<span class="spin"></span> Writing…';
     try { await planChapter(p, ci); save(p); show(); }
     catch (e) { toast(e.message, 4500); t.disabled = false; t.innerHTML = ICON.spark + ' Write chapter plan with AI'; }
   };
@@ -839,7 +885,7 @@ VIEWS.chapter = async ({ id, ci }, tok) => {
     if (!p.characters.length && !confirm('No characters yet - the AI will invent them in the text but they won\'t look consistent. Continue?')) return;
     const written = pg => pg.panels.some(x => x.desc.trim());
     const redo = c.pages.some(written) && confirm('Some pages already have panel descriptions. Rewrite them too?\n\nOK = rewrite every page\nCancel = only fill empty pages');
-    t.disabled = true; const st = m => { if (live(tok)) $('#bulk').textContent = m; };
+    snap(p, 'make whole chapter'); t.disabled = true; const st = m => { if (live(tok)) $('#bulk').textContent = m; };
     try {
       if (redo || !c.pages.some(written)) { st('Step 1/2: planning the chapter…'); await planChapter(p, ci); save(p); }
       if (live(tok)) { $('#c-title').value = c.title; $('#c-sum').value = c.summary; }
@@ -902,6 +948,8 @@ VIEWS.page = async ({ id, ci, pi }, tok) => {
         <button class="ib" data-act="delbub" data-pid="${pn.id}" data-k="${k}" aria-label="Remove bubble">${ICON.x}</button></div>`).join('')}
       <button class="btn" data-act="addbub" data-pid="${pn.id}" style="margin-top:8px">${ICON.plus} Add bubble</button>
       <div id="im-${pn.id}">${pn.img ? `<img class="thumb" data-img="${pn.img}" alt="Panel ${i + 1} art">` : ''}</div>
+      ${(pn.hist || []).length ? `<details class="adv"><summary>Earlier versions (${pn.hist.length})</summary><p class="small muted">Tap one to switch back to it. The current art is kept here too.</p>
+        <div class="hist">${pn.hist.map((h, k) => `<button data-act="hist" data-pid="${pn.id}" data-k="${k}" aria-label="Use version ${k + 1}"><img data-img="${h}" alt=""></button>`).join('')}</div></details>` : ''}
       <div class="row" style="margin-top:10px">
         <button class="btn ${pn.img ? '' : 'red'}" data-act="draw" data-pid="${pn.id}" ${job ? 'disabled' : ''}>${ICON.brush} ${pn.img ? 'Redraw' : 'Draw panel'}</button>
         <button class="btn" data-act="try3" data-pid="${pn.id}" ${job ? 'disabled' : ''}>${ICON.spark} Try 3 versions</button>
@@ -917,7 +965,8 @@ VIEWS.page = async ({ id, ci, pi }, tok) => {
     <div class="row" style="margin-bottom:10px"><button class="btn" data-act="prev" ${pi === 0 ? 'disabled' : ''} aria-label="Previous page">${ICON.left}</button>
       <div class="grow small muted" style="text-align:center">Page ${pi + 1} of ${c.pages.length}</div>
       <button class="btn" data-act="next" ${pi >= c.pages.length - 1 ? 'disabled' : ''} aria-label="Next page">${ICON.right}</button></div>
-    <div class="preview"><canvas id="pv" width="1000" height="1414"></canvas></div>
+    <div class="preview"><canvas id="pv" width="1000" height="1414" style="touch-action:none"></canvas></div>
+    <div id="bubbar" class="bubbar small"><span id="bubhint">Tip: drag a speech bubble on the page to move it.</span></div>
     <div class="counts" style="margin-top:14px;grid-template-columns:minmax(0,1fr) minmax(0,1fr)">
       <div><div class="lab">Panels on this page</div>${stepper('pcount', pg.panels.length, LIMITS.panels)}</div>
       <div><div class="lab">Layout</div><button class="btn wide" data-act="layout" ${opts.length < 2 ? 'disabled' : ''}>${ICON.grid} Layout ${pg.layout % opts.length + 1}/${opts.length}</button></div>
@@ -928,7 +977,46 @@ VIEWS.page = async ({ id, ci, pi }, tok) => {
     `<button class="btn red" data-act="drawpage" id="drawpage">${ICON.brush} Draw all panels</button>`);
 
   const pv = $('#pv'); let pvT;
-  const redraw = (delay = 350) => { clearTimeout(pvT); pvT = setTimeout(() => live(tok) && renderPage(pv, p, pg, 1), delay); };
+  let sel = null; // selected bubble { pn, k }
+  const overlay = () => {
+    const h = sel && (pv._hits || []).find(x => pg.panels[x.i] === sel.pn && x.k === sel.k); if (!h) return;
+    const g = pv.getContext('2d'); g.save(); g.setTransform(1, 0, 0, 1, 0, 0);
+    g.setLineDash([10, 7]); g.lineWidth = 3; g.strokeStyle = '#d7261e'; g.strokeRect(h.cx - h.rx - 6, h.cy - h.ry - 6, (h.rx + 6) * 2, (h.ry + 6) * 2);
+    if (h.tipX != null) { g.setLineDash([]); g.fillStyle = '#d7261e'; g.beginPath(); g.arc(h.tipX, h.tipY, 13, 0, 7); g.fill(); g.strokeStyle = '#fff'; g.stroke(); }
+    g.restore();
+  };
+  const redraw = (delay = 350) => { clearTimeout(pvT); pvT = setTimeout(async () => { if (!live(tok)) return; await renderPage(pv, p, pg, 1); overlay(); }, delay); };
+  const bubBar = () => {
+    $('#bubbar').innerHTML = sel ? `<span class="grow">Bubble selected: drag to move${(pv._hits || []).some(x => pg.panels[x.i] === sel.pn && x.k === sel.k && x.tipX != null) ? ', drag the red dot to aim the tail' : ''}.</span>
+      <button class="btn" data-act="bsz" data-d="-1" aria-label="Smaller">A−</button><button class="btn" data-act="bsz" data-d="1" aria-label="Bigger">A+</button>
+      <button class="btn" data-act="breset">Reset</button><button class="btn" data-act="bdone">Done</button>`
+      : '<span id="bubhint">Tip: drag a speech bubble on the page to move it.</span>';
+  };
+  ACT.bsz = t => { if (!sel) return; snap(p, 'bubble size'); const b = sel.pn.bubbles[sel.k]; b.size = clamp(Math.round(((+b.size || 1) + 0.15 * +t.dataset.d) * 100) / 100, 0.5, 2.2); save(p); redraw(0); };
+  ACT.breset = () => { if (!sel) return; snap(p, 'bubble reset'); const b = sel.pn.bubbles[sel.k]; delete b.px; delete b.py; delete b.tx; delete b.ty; delete b.size; save(p); redraw(0); };
+  ACT.bdone = () => { sel = null; bubBar(); redraw(0); };
+  { // drag bubbles / tails on the page preview
+    let drag = null;
+    const pt = e => { const r = pv.getBoundingClientRect(); return [(e.clientX - r.left) * PW / r.width, (e.clientY - r.top) * PH / r.height]; };
+    pv.addEventListener('pointerdown', e => {
+      const [x, y] = pt(e); const hits = pv._hits || [];
+      const tip = sel && hits.find(h => pg.panels[h.i] === sel.pn && h.k === sel.k && h.tipX != null && Math.hypot(x - h.tipX, y - h.tipY) < 34);
+      const h = tip || [...hits].reverse().find(h => ((x - h.cx) / (h.rx + 8)) ** 2 + ((y - h.cy) / (h.ry + 8)) ** 2 <= 1);
+      if (!h) { if (sel) { sel = null; bubBar(); redraw(0); } return; }
+      e.preventDefault(); pv.setPointerCapture(e.pointerId); snap(p, tip ? 'aim tail' : 'move bubble');
+      sel = { pn: pg.panels[h.i], k: h.k }; bubBar();
+      drag = { tip: !!tip, box: h.box, dx: x - h.cx, dy: y - h.cy };
+      redraw(0);
+    });
+    pv.addEventListener('pointermove', e => {
+      if (!drag) return; const [x, y] = pt(e); const b = sel.pn.bubbles[sel.k], bx = drag.box;
+      if (drag.tip) { b.tx = clamp((x - bx.x) / bx.w, 0.02, 0.98); b.ty = clamp((y - bx.y) / bx.h, 0.02, 0.98); }
+      else { b.px = clamp((x - drag.dx - bx.x) / bx.w, 0, 1); b.py = clamp((y - drag.dy - bx.y) / bx.h, 0, 1); }
+      renderPage(pv, p, pg, 1).then(overlay);
+    });
+    const end = () => { if (drag) { drag = null; save(p); } };
+    pv.addEventListener('pointerup', end); pv.addEventListener('pointercancel', end);
+  }
   const findPn = idv => pg.panels.find(x => x.id === idv);
   const refreshCard = pn => {
     if (!live(tok)) return; const el = $('#pn-' + pn.id); if (!el) return;
@@ -950,15 +1038,17 @@ VIEWS.page = async ({ id, ci, pi }, tok) => {
   bindSteppers((k, v) => {
     const lost = pg.panels.slice(v).filter(x => x.img).length;
     if (lost && !confirm(`Removing panels deletes ${plural(lost, 'drawn panel')}. OK?`)) { $('#pcount').textContent = pg.panels.length; return; }
-    setPanelCount(pg, v); save(p); show();
+    snap(p, 'panel count'); setPanelCount(pg, v); save(p); show();
   });
-  ACT.layout = () => { pg.layout = (pg.layout + 1) % opts.length; save(p); show(); };
+  ACT.layout = () => { snap(p, 'layout'); pg.layout = (pg.layout + 1) % opts.length; save(p); show(); };
   ACT.prev = () => nav('page', { id, ci, pi: pi - 1 }, true);
   ACT.next = () => nav('page', { id, ci, pi: pi + 1 }, true);
   ACT.pchar = t => { const pn = findPn(t.dataset.pid); const cid = t.dataset.cid; pn.chars = pn.chars.includes(cid) ? pn.chars.filter(x => x !== cid) : [...pn.chars, cid]; t.setAttribute('aria-pressed', pn.chars.includes(cid)); save(p); };
   ACT.addbub = t => { const pn = findPn(t.dataset.pid); pn.bubbles.push({ id: uid(), text: '', kind: 'speech', who: '' }); save(p); refreshCard(pn); $(`#pn-${pn.id} textarea[data-b="${pn.bubbles.length - 1}"]`)?.focus(); };
-  ACT.delbub = t => { const pn = findPn(t.dataset.pid); pn.bubbles.splice(+t.dataset.k, 1); save(p); refreshCard(pn); };
-  ACT.rmimg = t => { const pn = findPn(t.dataset.pid); dropImage(pn.img); pn.img = null; save(p); refreshCard(pn); };
+  ACT.delbub = t => { snap(p, 'delete bubble'); const pn = findPn(t.dataset.pid); pn.bubbles.splice(+t.dataset.k, 1); save(p); refreshCard(pn); };
+  ACT.rmimg = t => { const pn = findPn(t.dataset.pid); snap(p, 'remove art'); setPanelArt(pn, null); save(p); refreshCard(pn); };
+  ACT.hist = t => { const pn = findPn(t.dataset.pid); const h = pn.hist[+t.dataset.k]; if (!h) return;
+    snap(p, 'switch version'); pn.hist.splice(+t.dataset.k, 1); setPanelArt(pn, h); save(p); refreshCard(pn); toast('Switched to that version'); };
   ACT.draw = t => { const pn = findPn(t.dataset.pid); drawPanel(p, pg, pn, () => refreshCard(pn)); };
   ACT.try3 = t => { const pn = findPn(t.dataset.pid); drawVariants(p, pg, pn, () => { if (live(tok)) refreshCard(pn); }); };
   ACT.fix = t => { const pn = findPn(t.dataset.pid); fixSpot(p, pn, () => { if (live(tok)) refreshCard(pn); }); };
@@ -972,7 +1062,7 @@ VIEWS.page = async ({ id, ci, pi }, tok) => {
   ACT.savepg = async () => { const cv = document.createElement('canvas'); await renderPage(cv, p, pg, 1.5, false); download(await canvasBlob(cv), `${fname(p.title)}-ch${ci + 1}-p${String(pi + 1).padStart(2, '0')}.png`); toast('Page saved to Downloads'); };
   ACT.write = async t => {
     if (pg.panels.some(x => x.desc.trim() || x.bubbles.length) && !confirm('Replace this page\'s panel descriptions and bubbles with AI-written ones? (Art stays.)')) return;
-    t.disabled = true; t.innerHTML = '<span class="spin"></span> Writing page…';
+    snap(p, 'write page'); t.disabled = true; t.innerHTML = '<span class="spin"></span> Writing page…';
     try {
       await writePage(p, ci, pi);
       save(p); show(); toast('Page written - check it, then tap Draw all panels');
@@ -1019,7 +1109,7 @@ VIEWS.character = async ({ id, cid }, tok) => {
   ACT.savec = () => { if (!c.name.trim()) { toast('Give the character a name'); $('#ch-name').focus(); return; } commit(); back(); toast(`${c.name} saved`); };
   ACT.delc = async () => {
     if (!confirm(`Delete ${c.name || 'this character'}?`)) return;
-    p.characters = p.characters.filter(x => x.id !== c.id); dropImage(existing.portrait);
+    snap(p, 'delete character'); p.characters = p.characters.filter(x => x.id !== c.id);
     p.chapters.forEach(ch => ch.pages.forEach(pg => pg.panels.forEach(x => { x.chars = x.chars.filter(i => i !== c.id); })));
     await save(p, true); back();
   };
@@ -1209,7 +1299,8 @@ async function restoreBackup(file) {
   if (!SERVER) { if (S.engine === 'sd') S.engine = 'pollinations'; if (S.textEngine === 'ollama') S.textEngine = 'pollinations'; }
   if ('serviceWorker' in navigator && window.isSecureContext && !SERVER) navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(r => r.update()).catch(() => {});
   try { (await DB.allProjects()).forEach(p => PROJ.set(p.id, p)); } catch (e) {}
-  try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (e) {} // ask the phone not to clear our data
+  try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (e) {}
+  setTimeout(gcImages, 4000); // ask the phone not to clear our data
   stack.push({ name: 'home', params: {} }); history.replaceState({ d: 1 }, '');
   show();
 })();
