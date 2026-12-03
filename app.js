@@ -188,7 +188,8 @@ const newChapter = (i, pages, panels) => ({ id: uid(), title: `Chapter ${i + 1}`
 function imagesIn(p) {
   const ids = [];
   p.chapters.forEach(c => c.pages.forEach(pg => pg.panels.forEach(x => { x.img && ids.push(x.img); (x.hist || []).forEach(h => ids.push(h)); })));
-  p.characters.forEach(c => c.portrait && ids.push(c.portrait));
+  p.characters.forEach(c => { c.portrait && ids.push(c.portrait); c.sheet && ids.push(c.sheet); });
+  (p.places || []).forEach(pl => pl.img && ids.push(pl.img));
   return ids;
 }
 function stats(p) {
@@ -389,7 +390,8 @@ function panelPrompt(proj, pn) {
   const budget = Math.max(140, Math.floor(520 / Math.max(1, chars.length)));
   // Order matters: art AIs pay most attention to the start, so composition and action come first, looks after.
   const outfitNow = String(pn.outfit || '').trim();
-  return [st.p, shot && shot[2], count, pn.desc, outfitNow,
+  const place = placeOf(proj, pn);
+  return [st.p, shot && shot[2], count, pn.desc, place && `setting: ${place.name}, ${place.desc}`, outfitNow,
     ...chars.map(c => { const o = outfitOf(ch, c);
       return `${c.name}: ${lookShort(c, budget)}${o && !outfitNow.toLowerCase().includes(c.name.toLowerCase()) ? `, but in this scene wearing ${o} instead of the usual outfit` : ''}`; }),
     others && `${others} clearly visible in the scene`,
@@ -501,6 +503,12 @@ function parseJSON(t) {
   if (a < 0 || b < a) throw new Error('Story AI answered in the wrong format - try again');
   return JSON.parse(t.slice(a, b + 1));
 }
+const placeOf = (proj, pn) => pn.place && (proj.places || []).find(x => x.id === pn.place);
+function placesText(proj) {
+  const pl = (proj.places || []).filter(x => x.name);
+  return pl.length ? 'Places (use these exact names when a scene happens there):\n' + pl.map(x => `- ${x.name}: ${x.desc || ''}`).join('\n') + '\n' : '';
+}
+const memoryText = proj => proj.memory && proj.memory.trim() ? `Story so far (keep everything consistent with this):\n${proj.memory.trim()}\n` : '';
 function castText(proj) {
   return proj.characters.map(c => `- ${c.name || 'Unnamed'}${c.role ? ' (' + c.role + ')' : ''}: ${c.desc ? c.desc.trim() : [c.personality, charLook(c)].filter(Boolean).join('; ')}`).join('\n') || '- (no characters yet - invent fitting ones)';
 }
@@ -812,15 +820,29 @@ VIEWS.project = async ({ id, tab = 'chapters', fresh }, tok) => {
     <div id="exp" class="small muted"></div>
     ${s.drawn >= 4 && (!p.backupAt || p.updated - p.backupAt > 12 * 3600e3) ? `<div class="card" style="border-color:var(--red)"><b>Back up your work.</b> <span class="muted">${p.backupAt ? 'You\'ve made changes since your last backup.' : 'You haven\'t saved a backup of this manga yet.'} Everything lives only on this device - a backup file keeps it safe.</span>
       <button class="btn wide" data-act="backup" style="margin-top:8px">${ICON.save} Save backup now</button></div>` : ''}
-    <div class="tabs" role="tablist"><button role="tab" data-act="tab" data-t="chapters" aria-selected="${tab === 'chapters'}">Chapters</button><button role="tab" data-act="tab" data-t="characters" aria-selected="${tab === 'characters'}">Characters (${p.characters.length})</button></div>
+    <div class="tabs" role="tablist"><button role="tab" data-act="tab" data-t="chapters" aria-selected="${tab === 'chapters'}">Chapters</button><button role="tab" data-act="tab" data-t="characters" aria-selected="${tab === 'characters'}">Cast (${p.characters.length})</button><button role="tab" data-act="tab" data-t="places" aria-selected="${tab === 'places'}">Places</button><button role="tab" data-act="tab" data-t="story" aria-selected="${tab === 'story'}">Story</button></div>
     ${tab === 'chapters' ? chapters + `<button class="btn wide" data-act="addchap" style="margin-top:8px">${ICON.plus} Add a chapter</button>`
+      : tab === 'places' ? `<p class="small muted">Save the places your story keeps coming back to. Pick one on a panel (or let the AI pick) and its description goes into the art, so backgrounds stay the same.</p>
+        ${(p.places || []).map(pl => `<div class="card charrow" data-act="place" data-id="${esc(pl.id)}" role="button" tabindex="0">${pl.img ? `<img data-img="${esc(pl.img)}" alt="">` : '<div class="ph"></div>'}<div class="meta"><h3>${esc(pl.name || 'Unnamed place')}</h3><div class="tags">${esc(pl.desc || '')}</div></div></div>`).join('') || `<div class="card empty">${EMPTY_ART}<h3>No places yet</h3><p class="muted">An apartment, a club, a rooftop, a hideout…</p></div>`}`
+      : tab === 'story' ? `<label class="f" for="mem">Story memory <small>(the AI reads this before writing anything)</small></label>
+        <textarea id="mem" style="min-height:260px" placeholder="Key events so far, relationships, where things stand now, open threads…">${esc(p.memory || '')}</textarea>
+        <p class="small muted">Updated automatically after “Make whole chapter with AI”. You can edit it - fix anything the AI got wrong, or add things it must remember.</p>
+        <button class="btn" data-act="memupd" id="memupd">${ICON.spark} Update from the story with AI</button>`
       : `${fresh && !p.characters.length ? '<div class="card"><b>Step 2: your cast.</b> <span class="muted">Create your main characters so the AI draws them the same way in every panel. You can skip this and add them later.</span></div>' : ''}
          ${chars || `<div class="card empty">${EMPTY_ART}<h3>No characters yet</h3><p class="muted">Hero, rival, love interest, villain… add whoever your story needs.</p></div>`}`}`,
-    tab === 'chapters' ? `<button class="btn red" data-act="read">${ICON.book} Read from the start</button>` : `<button class="btn red" data-act="newchar">${ICON.plus} Create a character</button>${fresh ? `<button class="btn" data-act="tab" data-t="chapters">Next: chapters</button>` : ''}`);
+    tab === 'chapters' ? `<button class="btn red" data-act="read">${ICON.book} Read from the start</button>` : tab === 'places' ? `<button class="btn red" data-act="newplace">${ICON.plus} Add a place</button>` : tab === 'story' ? '' : `<button class="btn red" data-act="newchar">${ICON.plus} Create a character</button>${fresh ? `<button class="btn" data-act="tab" data-t="chapters">Next: chapters</button>` : ''}`);
   ACT.tab = t => { cur.params = { id, tab: t.dataset.t }; show(); };
   ACT.chap = t => nav('chapter', { id, ci: +t.dataset.i });
   ACT.char = t => nav('character', { id, cid: t.dataset.id });
   ACT.newchar = () => nav('character', { id, cid: null });
+  ACT.place = t => nav('place', { id, plid: t.dataset.id });
+  ACT.newplace = () => nav('place', { id, plid: null });
+  if ($('#mem')) $('#mem').oninput = e => { p.memory = e.target.value; save(p); };
+  ACT.memupd = async t => {
+    snap(p, 'story memory'); t.disabled = true; t.innerHTML = '<span class="spin"></span> Reading the story…';
+    try { await updateMemory(p); save(p); show(); toast('Story memory updated'); }
+    catch (e) { toast(e.message, 4500); t.disabled = false; t.innerHTML = ICON.spark + ' Update from the story with AI'; }
+  };
   ACT.edit = () => nav('wizard', { id });
   ACT.read = () => openReader(p, 0);
   ACT.backup = async () => { await makeBackup(p); show(); };
@@ -830,12 +852,28 @@ VIEWS.project = async ({ id, tab = 'chapters', fresh }, tok) => {
   for (const im of $$('img[data-img]')) loadImg(im.dataset.img).then(x => { if (x && live(tok)) im.src = x.src; });
 };
 
+// Keeps a short running summary of the story (events, relationships, where things stand) for the AI.
+async function updateMemory(p) {
+  const done = p.chapters.map((ch, i) => {
+    const pages = ch.pages.map((pg, k) => pg.panels.filter(x => x.desc.trim()).map(x => `${x.desc} ${x.bubbles.map(b => (b.who ? b.who + ': ' : '') + '"' + b.text + '"').join(' ')}`).join(' ')).filter(Boolean);
+    return pages.length || ch.summary ? `Chapter ${i + 1} "${ch.title}":\n${ch.summary || ''}\n${pages.join('\n').slice(0, 3000)}` : '';
+  }).filter(Boolean).join('\n\n');
+  if (!done) throw new Error('Write some chapters or pages first');
+  const txt = await genText(`You are the story editor of the manga "${p.title}". Characters:\n${castText(p)}\n${p.memory ? 'Previous story memory:\n' + p.memory + '\n' : ''}Story written so far:\n${done.slice(-12000)}
+Write an updated STORY MEMORY: plain text, at most 200 words, as short lines under these headings:
+Key events so far:
+Relationships:
+Where things stand now:
+Open threads:
+Only state facts from the story; do not invent anything.`);
+  p.memory = txt.trim();
+}
 async function planChapter(p, ci) {
   const c = p.chapters[ci];
   const prev = p.chapters.slice(0, ci).map((x, i) => `Chapter ${i + 1}: ${x.summary || x.title}`).join('\n');
   const notes = c.summary.trim();
   const txt = await genText(`You are a manga writer. Manga: "${p.title}". Genre: ${p.genre || 'any'}. Story idea: ${p.synopsis || 'surprise me'}.
-Characters:\n${castText(p)}\n${prev ? 'Earlier chapters:\n' + prev + '\n' : ''}${notes ? `The author's notes for this chapter:\n${notes}\n` : ''}Write a page-by-page plan for chapter ${ci + 1} of ${p.chapters.length}, which has exactly ${c.pages.length} pages.
+Characters:\n${castText(p)}\n${placesText(p)}${memoryText(p)}${prev ? 'Earlier chapters:\n' + prev + '\n' : ''}${notes ? `The author's notes for this chapter:\n${notes}\n` : ''}Write a page-by-page plan for chapter ${ci + 1} of ${p.chapters.length}, which has exactly ${c.pages.length} pages.
 STRICT RULES:
 - ${notes ? "Follow the author's notes exactly: keep every event, in the same order, and do not change what happens, who does it, or how it ends." : 'Continue the story idea and earlier chapters naturally.'}
 - Do NOT add new major events, twists, deaths, romances, flashbacks, powers or reveals that are not in the notes. Only add small connecting moments (reactions, setting, quiet beats) to fill the pages.
@@ -858,7 +896,7 @@ Genre: ${p.genre || 'any'}. Story idea: ${p.synopsis || 'surprise me'}.
 Chapter plan: ${c.summary || '(none - continue the story naturally)'}
 ${beat ? `THIS PAGE (page ${pi + 1}) must show exactly this and nothing more: ${beat}` : ''}
 Characters:\n${castText(p)}
-${p.characters.some(ch => outfitOf(c, ch)) ? 'Outfits in this chapter (use these, not the usual outfits):\n' + p.characters.filter(ch => outfitOf(c, ch)).map(ch => `- ${ch.name}: ${outfitOf(c, ch)}`).join('\n') + '\n' : ''}Previous page:\n${prevTxt}
+${placesText(p)}${memoryText(p)}${p.characters.some(ch => outfitOf(c, ch)) ? 'Outfits in this chapter (use these, not the usual outfits):\n' + p.characters.filter(ch => outfitOf(c, ch)).map(ch => `- ${ch.name}: ${outfitOf(c, ch)}`).join('\n') + '\n' : ''}Previous page:\n${prevTxt}
 STRICT RULES:
 - Show only what the plan says happens on this page. Do not jump ahead to events of later pages and do not add new events, twists or reveals.
 - Only use the characters listed above, by their exact names. Do not invent new named characters; unnamed background people are fine.
@@ -869,7 +907,7 @@ STRICT RULES:
 - The description must agree with "characters" and "others": do not mention people who are not listed there.
 Write exactly ${pg.panels.length} panels. Keep dialogue short like real manga (max 15 words per bubble, 0-2 bubbles per panel).
 Reply with ONLY this JSON and nothing else:
-{"panels":[{"description":"what is visible in the panel, 1-2 sentences, describe action, setting and expressions","shot":"one of: ${SHOTS.slice(1).map(s => s[1]).join(', ')}","characters":["exact character names in the panel"],"others":"unnamed people visible, with a number, or empty","outfit":"only if someone's clothing changes in this panel (e.g. takes off a jacket), else empty","dialogue":[{"speaker":"name or Narrator","text":"...","type":"speech|thought|shout|narration"}]}]}`);
+{"panels":[{"description":"what is visible in the panel, 1-2 sentences, describe action, setting and expressions","shot":"one of: ${SHOTS.slice(1).map(s => s[1]).join(', ')}","characters":["exact character names in the panel"],"others":"unnamed people visible, with a number, or empty","outfit":"only if someone's clothing changes in this panel (e.g. takes off a jacket), else empty","place":"exact place name from the Places list, or empty","dialogue":[{"speaker":"name or Narrator","text":"...","type":"speech|thought|shout|narration"}]}]}`);
   const j = parseJSON(txt); const arr = Array.isArray(j.panels) ? j.panels : [];
   if (!arr.length) throw new Error('Story AI gave no panels - try again');
   pg.panels.forEach((pn, i) => {
@@ -881,6 +919,7 @@ Reply with ONLY this JSON and nothing else:
     pn.chars = p.characters.filter(ch => ch.name && names.some(n => n.includes(ch.name.toLowerCase()) || ch.name.toLowerCase().includes(n))).map(ch => ch.id);
     pn.others = String(a.others || '').trim();
     pn.outfit = String(a.outfit || '').trim();
+    { const pl = String(a.place || '').toLowerCase().trim(); const m = pl && (p.places || []).find(x => x.name && (pl.includes(x.name.toLowerCase()) || x.name.toLowerCase().includes(pl))); pn.place = m ? m.id : ''; }
     pn.bubbles = (a.dialogue || []).slice(0, 4).map(dl => ({ id: uid(), who: String(dl.speaker || ''), text: String(dl.text || '').trim(),
       kind: BUBBLE_TYPES.some(b => b[0] === dl.type) ? dl.type : (String(dl.speaker).toLowerCase() === 'narrator' ? 'narration' : 'speech') })).filter(b => b.text);
   });
@@ -900,7 +939,7 @@ VIEWS.chapter = async ({ id, ci }, tok) => {
       ${p.characters.map(ch => `<label class="f" for="of-${esc(ch.id)}">${esc(ch.name || 'Unnamed')}</label><input id="of-${esc(ch.id)}" type="text" data-oc="${esc(ch.id)}" value="${esc((c.outfits || {})[ch.id] || '')}" placeholder="usual outfit">`).join('')}</details>` : ''}
     <div class="sec"><h2>Pages</h2><span class="small muted">Tap a page to edit it</span></div>
     <div class="grid">${c.pages.map((pg, i) => `<button class="pg" data-act="page" data-i="${i}"><canvas data-pg="${i}" width="100" height="141"></canvas>Page ${i + 1}</button>`).join('')}</div>
-    <div class="row" style="margin-top:16px"><button class="btn" data-act="addpage">${ICON.plus} Add page</button><button class="btn" data-act="export">${ICON.save} Save chapter images</button></div>
+    <div class="row" style="margin-top:16px"><button class="btn" data-act="addpage">${ICON.plus} Add page</button><button class="btn" data-act="export">${ICON.save} Save chapter images</button><button class="btn" data-act="share">${ICON.book} Share chapter</button></div>
     <div id="bulk" class="small muted" style="margin-top:10px"></div>
     <details class="adv"><summary>More</summary><button class="btn wide" data-act="delchap">${ICON.trash} Delete this chapter</button></details>`,
     `<button class="btn" data-act="read">${ICON.book} Read</button><button class="btn red" data-act="drawall" id="drawall">${ICON.brush} Draw all empty panels</button>`);
@@ -935,11 +974,13 @@ VIEWS.chapter = async ({ id, ci }, tok) => {
       }
       await flushSaves();
       if (!live(tok)) return toast('Chapter written. Open it to check the pages, then draw.', 4500);
+      try { st('Updating story memory…'); await updateMemory(p); save(p); } catch (e) {}
       st('Pages written. Check them first: tap a page to read and fix its panels. When it looks right, tap “Draw all empty panels”.');
       toast('Chapter written - check the pages, then tap Draw all empty panels', 5000);
     } catch (e) { toast(e.message, 5000); st('Stopped: ' + e.message + ' - tap the button again to continue.'); }
     if (live(tok)) t.disabled = false;
   };
+  ACT.share = t => shareChapter(p, ci, t, m => { if (live(tok)) $('#bulk').textContent = m; });
   ACT.export = async t => {
     t.disabled = true; const cv = document.createElement('canvas');
     for (let i = 0; i < c.pages.length; i++) {
@@ -973,6 +1014,7 @@ VIEWS.page = async ({ id, ci, pi }, tok) => {
       <label class="f">Who is in it</label><div class="chips">${charChips(pn)}</div>
       <label class="f" for="o-${pn.id}">Others in the panel <small>(enemies, crowd - with how many)</small></label>
       <input id="o-${pn.id}" type="text" data-pid="${pn.id}" data-k="others" value="${esc(pn.others || '')}" placeholder="3 masked gang thugs with pipes">
+      ${(p.places || []).length ? `<label class="f" for="pl-${pn.id}">Where</label><select id="pl-${pn.id}" data-pid="${pn.id}" data-k="place"><option value="">(not a saved place)</option>${p.places.map(x => `<option value="${esc(x.id)}" ${pn.place === x.id ? 'selected' : ''}>${esc(x.name || 'Unnamed place')}</option>`).join('')}</select>` : ''}
       <label class="f" for="w-${pn.id}">Outfit change in this panel <small>(optional)</small></label>
       <input id="w-${pn.id}" type="text" data-pid="${pn.id}" data-k="outfit" value="${esc(pn.outfit || '')}" placeholder="Mira has taken her jacket off">
       <label class="f" for="s-${pn.id}">Camera shot</label>
@@ -1134,6 +1176,10 @@ VIEWS.character = async ({ id, cid }, tok) => {
     <div class="row" style="align-items:flex-start;flex-wrap:nowrap"><img class="portrait" id="por" alt="Portrait" ${c.portrait ? '' : 'hidden'}><div class="portrait" id="porph" ${c.portrait ? 'hidden' : ''} style="display:grid;place-items:center;font-size:13px;text-align:center;padding:8px" >No portrait yet</div>
       <div class="grow"><p class="small muted" style="margin-top:0">Your description is added to every panel this character is in, so they look the same through the whole manga. The drawing always shows them full body, head to toe, so you can check the whole outfit.</p>
       <button class="btn wide" data-act="portrait" id="pbtn">${ICON.brush} ${c.portrait ? 'Redraw portrait' : 'Draw portrait'}</button></div></div>
+    ${existing ? `<details class="adv" ${c.sheet ? 'open' : ''}><summary>Expression sheet</summary>
+      <p class="small muted">Six faces of this character (happy, angry, sad, surprised, embarrassed, determined) to check they stay on-model.</p>
+      <img class="thumb" id="sheet" alt="Expression sheet" ${c.sheet ? '' : 'hidden'}>
+      <button class="btn wide" data-act="sheet" style="margin-top:8px">${ICON.brush} ${c.sheet ? 'Redraw' : 'Draw'} expression sheet</button></details>` : ''}
     <label class="f" for="ch-name">Name</label><input id="ch-name" type="text" data-k="name" value="${esc(c.name)}" placeholder="Mira">
     <label class="f" for="ch-desc">Description <small>(looks first: hair, eyes, body, outfit - then personality)</small></label>
     <textarea id="ch-desc" data-k="desc" style="min-height:240px" placeholder="Young woman, slim. Messy shoulder-length teal hair, warm brown eyes, freckles. Oversized yellow raincoat over a black hoodie, ripped jeans, red sneakers. Cheerful, reckless and loyal; a street courier who knows every shortcut in the city.">${esc(c.desc)}</textarea>
@@ -1141,6 +1187,20 @@ VIEWS.character = async ({ id, cid }, tok) => {
     ${existing ? `<details class="adv"><summary>More</summary><button class="btn wide" data-act="delc">${ICON.trash} Delete character</button></details>` : ''}`,
     `<button class="btn red" data-act="savec">Save character</button>`);
   if (c.portrait) loadImg(c.portrait).then(x => { if (x && live(tok)) $('#por').src = x.src; });
+  if (c.sheet) loadImg(c.sheet).then(x => { if (x && live(tok)) $('#sheet').src = x.src; });
+  ACT.sheet = async t => {
+    if (!charLook(c)) return toast('Write a description first');
+    t.disabled = true; t.innerHTML = '<span class="spin"></span> Drawing…';
+    try {
+      const { w, h } = sizeFor(3 / 2);
+      const refs = SERVER && S.engine === 'sd' && S.charRef && S.cnModel && c.portrait ? [(await blobToData(await DB.getImage(c.portrait))).split(',')[1]] : [];
+      const blob = await genImage({ prompt: [styleOf(p).p, 'character expression sheet, the same character drawn 6 times as head and shoulders portraits in a 3 by 2 grid, expressions: happy smiling, angry shouting, sad crying, surprised, embarrassed blushing, determined, consistent face and hair in every portrait, plain background', charLook(c), 'no text, no labels'].join(', '),
+        negative: negPrompt(p), w, h, seed: rseed(), refs }, s => { if (live(tok)) t.innerHTML = `<span class="spin"></span> Waiting ${s}s…`; });
+      c.sheet = await setImage(blob); if (existing) commit();
+      if (live(tok)) { const x = await loadImg(c.sheet); $('#sheet').src = x.src; $('#sheet').hidden = false; }
+    } catch (e) { toast(e.message, 4500); }
+    if (live(tok)) { t.disabled = false; t.innerHTML = ICON.brush + ' Redraw expression sheet'; }
+  };
   const count = () => { const n = c.desc.trim().length; $('#desc-count').textContent = n > 700 ? `${n} characters - only the first 700 are sent to the art AI, so put the look first.` : ''; };
   MAIN.oninput = e => { const k = e.target.dataset.k; if (!k) return; c[k] = e.target.value; if (k === 'desc') count(); };
   count();
@@ -1165,6 +1225,40 @@ VIEWS.character = async ({ id, cid }, tok) => {
     if (!confirm(`Delete ${c.name || 'this character'}?`)) return;
     snap(p, 'delete character'); p.characters = p.characters.filter(x => x.id !== c.id);
     p.chapters.forEach(ch => ch.pages.forEach(pg => pg.panels.forEach(x => { x.chars = x.chars.filter(i => i !== c.id); })));
+    await save(p, true); back();
+  };
+};
+
+VIEWS.place = async ({ id, plid }, tok) => {
+  const p = getProj(id); if (!p) return back(); p.places = p.places || [];
+  const existing = plid && p.places.find(x => x.id === plid);
+  const pl = existing ? { ...existing } : { id: 'pl_' + uid(), name: '', desc: '', img: null };
+  frame(existing ? (pl.name || 'Place') : 'New place', `
+    <img class="thumb" id="plimg" alt="" ${pl.img ? '' : 'hidden'}>
+    <label class="f" for="pl-name">Name</label><input id="pl-name" type="text" data-k="name" value="${esc(pl.name)}" placeholder="Mira's apartment">
+    <label class="f" for="pl-desc">What it looks like</label>
+    <textarea id="pl-desc" data-k="desc" style="min-height:160px" placeholder="Cramped top-floor studio, rain-streaked window with neon signs outside, unmade bed, cables and old monitors everywhere, warm desk lamp">${esc(pl.desc)}</textarea>
+    <button class="btn wide" data-act="pldraw" style="margin-top:10px">${ICON.brush} ${pl.img ? 'Redraw' : 'Draw'} this place</button>
+    ${existing ? `<details class="adv"><summary>More</summary><button class="btn wide" data-act="pldel">${ICON.trash} Delete place</button></details>` : ''}`,
+    `<button class="btn red" data-act="plsave">Save place</button>`);
+  if (pl.img) loadImg(pl.img).then(x => { if (x && live(tok)) $('#plimg').src = x.src; });
+  MAIN.oninput = e => { const k = e.target.dataset.k; if (k) pl[k] = e.target.value; };
+  const commit = () => { const i = p.places.findIndex(x => x.id === pl.id); if (i < 0) p.places.push({ ...pl }); else p.places[i] = { ...pl }; save(p, true); };
+  ACT.pldraw = async t => {
+    if (!pl.desc.trim()) return toast('Describe the place first');
+    t.disabled = true; t.innerHTML = '<span class="spin"></span> Drawing…';
+    try {
+      const { w, h } = sizeFor(16 / 9);
+      const blob = await genImage({ prompt: [styleOf(p).p, 'establishing shot background, no people, empty scene', pl.name, pl.desc, 'no text'].filter(Boolean).join(', '), negative: negPrompt(p), w, h, seed: rseed() });
+      pl.img = await setImage(blob); if (existing) commit();
+      if (live(tok)) { const x = await loadImg(pl.img); $('#plimg').src = x.src; $('#plimg').hidden = false; }
+    } catch (e) { toast(e.message, 4500); }
+    if (live(tok)) { t.disabled = false; t.innerHTML = ICON.brush + ' Redraw this place'; }
+  };
+  ACT.plsave = () => { if (!pl.name.trim()) { toast('Give the place a name'); $('#pl-name').focus(); return; } snap(p, 'save place'); commit(); back(); toast(`${pl.name} saved`); };
+  ACT.pldel = async () => {
+    if (!confirm(`Delete ${pl.name || 'this place'}?`)) return; snap(p, 'delete place');
+    p.places = p.places.filter(x => x.id !== pl.id); p.chapters.forEach(ch => ch.pages.forEach(pg => pg.panels.forEach(x => { if (x.place === pl.id) x.place = ''; })));
     await save(p, true); back();
   };
 };
@@ -1319,6 +1413,32 @@ async function exportManga(p, kind, btn, status) {
     const blob = kind === 'pdf' ? makePdf(out.map(o => ({ jpg: o.data, w: o.w, h: o.h })), p.title || 'Manga') : makeZip(out);
     download(blob, `${fname(p.title)}.${kind}`); status(''); toast(kind === 'pdf' ? 'PDF saved to Downloads' : 'Comic file saved to Downloads');
   } catch (e) { status(''); toast('Export failed: ' + e.message, 4500); }
+  btn.disabled = false;
+}
+
+/* ============ share: one self-contained reader file per chapter ============ */
+async function shareChapter(p, ci, btn, status) {
+  const c = p.chapters[ci]; btn.disabled = true; const cv = document.createElement('canvas'); const pages = [];
+  try {
+    for (let i = 0; i < c.pages.length; i++) {
+      status(`Preparing page ${i + 1} of ${c.pages.length}…`);
+      await renderPage(cv, p, c.pages[i], 1.2, false); pages.push(cv.toDataURL('image/jpeg', 0.85)); await sleep(0);
+    }
+    const title = `${p.title || 'Manga'} - Ch. ${ci + 1}: ${c.title}`;
+    const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${esc(title)}</title><style>html,body{margin:0;background:#0d0d0d;color:#eee;font:600 15px system-ui,sans-serif;height:100%}
+.s{display:flex;overflow-x:auto;scroll-snap-type:x mandatory;height:calc(100% - 44px)${p.rtl ? ';direction:rtl' : ''}}.s::-webkit-scrollbar{display:none}
+.p{flex:0 0 100%;scroll-snap-align:center;display:grid;place-items:center;padding:6px;box-sizing:border-box}
+img{max-width:100%;max-height:100%;background:#fff}.b{height:44px;display:flex;align-items:center;justify-content:center}</style></head>
+<body><div class="s" id="s">${pages.map((u, i) => `<div class="p"><img src="${u}" alt="Page ${i + 1}"></div>`).join('')}</div>
+<div class="b" id="b">${esc(title)} · swipe to read</div>
+<script>const s=document.getElementById('s'),b=document.getElementById('b');s.addEventListener('scroll',()=>{const i=Math.round(Math.abs(s.scrollLeft)/s.clientWidth);b.textContent=(i+1)+' / ${pages.length}'});<\/script></body></html>`;
+    const file = new File([html], `${fname(p.title)}-ch${ci + 1}.html`, { type: 'text/html' });
+    status('');
+    if (navigator.canShare && navigator.canShare({ files: [file] })) {
+      try { await navigator.share({ files: [file], title }); } catch (e) { if (e.name !== 'AbortError') download(file, file.name); }
+    } else { download(file, file.name); toast('Reader file saved to Downloads - send it to anyone, it opens in any browser', 5000); }
+  } catch (e) { status(''); toast('Share failed: ' + e.message, 4500); }
   btn.disabled = false;
 }
 
