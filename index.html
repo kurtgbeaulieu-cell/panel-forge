@@ -123,6 +123,15 @@ details.adv{margin-top:12px}details.adv summary{cursor:pointer;font-weight:700;m
 .hero{background:var(--ink);color:var(--bg);margin:-16px -14px 16px;padding:26px 18px 22px;position:relative;overflow:hidden}
 .hero p{margin:10px 0 0;max-width:30em;opacity:.85}
 .hero svg.tone{position:absolute;right:-30px;top:-20px;width:220px;opacity:.22}
+.pick{position:fixed;inset:0;z-index:50;background:rgba(0,0,0,.82);display:grid;place-items:center;padding:16px;overflow:auto}
+.pick-in{background:var(--paper,#fff);color:var(--ink,#111);border:3px solid var(--line);padding:16px;width:100%;max-width:560px}
+.pick-in h2{margin-top:0}
+.pick-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin-bottom:12px}
+.pick-grid button{padding:0;border:3px solid var(--line);background:var(--tone);cursor:pointer}
+.pick-grid img{width:100%;display:block}
+.fix-wrap{position:relative;border:2px solid var(--line);touch-action:none}
+.fix-wrap canvas{width:100%;display:block}
+.fix-wrap #fx-mask{position:absolute;inset:0;height:100%}
 </style>
 </head>
 <body>
@@ -134,6 +143,6 @@ details.adv{margin-top:12px}details.adv summary{cursor:pointer;font-weight:700;m
 </header>
 <main id="main"><p class="muted">Loading Panel Forge…</p></main>
 <div id="bar"></div>
-<script src="app.js?v=13"></script>
+<script src="app.js?v=14"></script>
 </body>
 </html>

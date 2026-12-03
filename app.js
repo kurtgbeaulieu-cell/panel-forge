@@ -149,7 +149,7 @@ const LAYOUTS = {
 const LIMITS = { chapters: [1, 50], pages: [1, 60], panels: [1, 9] };
 const styleOf = p => STYLES.find(s => s.id === p.style) || STYLES[0];
 
-const newPanel = () => ({ id: uid(), desc: '', shot: 'auto', chars: [], bubbles: [], img: null, seed: rseed(), lock: false, extra: '', others: '' });
+const newPanel = () => ({ id: uid(), desc: '', shot: 'auto', chars: [], bubbles: [], img: null, seed: rseed(), lock: false, extra: '', others: '', outfit: '' });
 const newPage = n => ({ id: uid(), layout: 0, panels: Array.from({ length: n }, newPanel) });
 const newChapter = (i, pages, panels) => ({ id: uid(), title: `Chapter ${i + 1}`, summary: '', pages: Array.from({ length: pages }, () => newPage(panels)) });
 
@@ -312,8 +312,11 @@ function lookShort(c, budget) {
   const cut = t.slice(0, budget); const end = Math.max(cut.lastIndexOf('. '), cut.lastIndexOf(', '));
   return (end > budget * 0.5 ? cut.slice(0, end) : cut).trim();
 }
+const chapterOf = (proj, pn) => proj.chapters.find(ch => ch.pages.some(pg => pg.panels.includes(pn)));
+// What a character wears in a chapter (set in the chapter's "Outfits" box), or '' for their usual outfit.
+const outfitOf = (ch, c) => String((ch && ch.outfits && ch.outfits[c.id]) || '').trim();
 function panelPrompt(proj, pn) {
-  const st = styleOf(proj); const shot = SHOTS.find(s => s[0] === pn.shot);
+  const st = styleOf(proj); const shot = SHOTS.find(s => s[0] === pn.shot); const ch = chapterOf(proj, pn);
   const chars = pn.chars.map(id => proj.characters.find(c => c.id === id)).filter(Boolean);
   const others = String(pn.others || '').trim(); const on = othersCount(others);
   const total = chars.length + on;
@@ -322,8 +325,10 @@ function panelPrompt(proj, pn) {
     total === 1 ? `exactly one person in the image: ${who}, solo` : `exactly ${total} people in the image, no more and no less: ${who}`;
   const budget = Math.max(140, Math.floor(520 / Math.max(1, chars.length)));
   // Order matters: art AIs pay most attention to the start, so composition and action come first, looks after.
-  return [st.p, shot && shot[2], count, pn.desc,
-    ...chars.map(c => `${c.name}: ${lookShort(c, budget)}`),
+  const outfitNow = String(pn.outfit || '').trim();
+  return [st.p, shot && shot[2], count, pn.desc, outfitNow,
+    ...chars.map(c => { const o = outfitOf(ch, c);
+      return `${c.name}: ${lookShort(c, budget)}${o && !outfitNow.toLowerCase().includes(c.name.toLowerCase()) ? `, but in this scene wearing ${o} instead of the usual outfit` : ''}`; }),
     others && `${others} clearly visible in the scene`,
     proj.genre && proj.genre.toLowerCase() + ' story', pn.extra, 'no text, no speech bubbles']
     .filter(Boolean).join(', ');
@@ -439,6 +444,55 @@ function castText(proj) {
 
 /* jobs: panel id -> status text, so re-renders keep spinners */
 const JOBS = new Map();
+// Repaint part of a panel (laptop Stable Diffusion): paint over the bad spot, describe what should be there.
+async function fixSpot(proj, pn, refresh) {
+  const blob = await DB.getImage(pn.img); if (!blob) return toast('No art to fix');
+  const im = await loadImg(pn.img); const W = im.naturalWidth, H = im.naturalHeight;
+  const ov = document.createElement('div'); ov.className = 'pick';
+  ov.innerHTML = `<div class="pick-in"><h2>Fix a spot</h2><p class="small">Paint over the part to redraw (a hand, a face…).</p>
+    <div class="fix-wrap"><canvas id="fx-img"></canvas><canvas id="fx-mask"></canvas></div>
+    <div class="row" style="margin-top:8px"><label class="small">Brush <input id="fx-size" type="range" min="10" max="120" value="40"></label><button class="btn" data-x="clear">Clear</button></div>
+    <label class="f" for="fx-p">What should be there</label><input id="fx-p" type="text" value="${esc(pn.desc)}">
+    <div class="row" style="margin-top:10px"><button class="btn" data-x="cancel">Cancel</button><button class="btn red" data-x="go">${ICON.brush} Redraw spot</button></div></div>`;
+  document.body.appendChild(ov);
+  const ci = ov.querySelector('#fx-img'), cm = ov.querySelector('#fx-mask');
+  [ci, cm].forEach(c => { c.width = W; c.height = H; });
+  ci.getContext('2d').drawImage(im, 0, 0);
+  const mx = cm.getContext('2d'); mx.fillStyle = 'rgba(215,38,30,.55)'; mx.strokeStyle = 'rgba(215,38,30,.55)'; mx.lineCap = 'round'; mx.lineJoin = 'round';
+  let down = false, last = null, painted = false;
+  const pt = e => { const r = cm.getBoundingClientRect(); return [(e.clientX - r.left) * W / r.width, (e.clientY - r.top) * H / r.height]; };
+  const size = () => +ov.querySelector('#fx-size').value * W / cm.getBoundingClientRect().width;
+  cm.onpointerdown = e => { down = true; cm.setPointerCapture(e.pointerId); last = pt(e); mx.beginPath(); mx.arc(last[0], last[1], size() / 2, 0, 7); mx.fill(); painted = true; };
+  cm.onpointermove = e => { if (!down) return; const q = pt(e); mx.lineWidth = size(); mx.beginPath(); mx.moveTo(last[0], last[1]); mx.lineTo(q[0], q[1]); mx.stroke(); last = q; };
+  cm.onpointerup = cm.onpointercancel = () => { down = false; };
+  const act = await new Promise(res => ov.onclick = e => { const b = e.target.closest('[data-x]'); if (!b) return;
+    if (b.dataset.x === 'clear') { mx.clearRect(0, 0, W, H); painted = false; } else if (b.dataset.x === 'go' && !painted) toast('Paint over the spot first'); else res(b.dataset.x); });
+  const fixText = ov.querySelector('#fx-p').value.trim();
+  // turn the painted overlay into a black/white mask
+  const mk = document.createElement('canvas'); mk.width = W; mk.height = H; const k = mk.getContext('2d');
+  k.fillStyle = '#000'; k.fillRect(0, 0, W, H); const md = mx.getImageData(0, 0, W, H), out = k.getImageData(0, 0, W, H);
+  for (let i = 3; i < md.data.length; i += 4) if (md.data[i] > 10) { out.data[i - 3] = out.data[i - 2] = out.data[i - 1] = 255; }
+  k.putImageData(out, 0, 0);
+  ov.remove();
+  if (act !== 'go') return;
+  JOBS.set(pn.id, 'Fixing…'); refresh && refresh();
+  try {
+    const tmp = { ...pn, desc: fixText || pn.desc };
+    let prompt = panelPrompt(proj, tmp); adultCheck(prompt); if (S.adult) prompt = ADULT_POS + ', ' + prompt;
+    const body = { init_images: [(await blobToData(blob)).split(',')[1]], mask: mk.toDataURL('image/png').split(',')[1],
+      prompt, negative_prompt: negPrompt(proj, pn), denoising_strength: 0.75, inpainting_fill: 1, inpaint_full_res: true, inpaint_full_res_padding: 48,
+      mask_blur: 8, width: W, height: H, steps: +S.sdSteps, cfg_scale: +S.sdCfg, sampler_name: S.sdSampler || undefined, seed: rseed() };
+    if (S.sdScheduler) body.scheduler = S.sdScheduler;
+    if (S.sdModel) { body.override_settings = { sd_model_checkpoint: S.sdModel }; body.override_settings_restore_afterwards = false; }
+    const r = await fetch('/sd/sdapi/v1/img2img', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    if (!r.ok) throw new Error(r.status === 502 ? 'Stable Diffusion is not running on the laptop' : 'Stable Diffusion error ' + await readError(r));
+    const j = await r.json(); if (!j.images || !j.images[0]) throw new Error('Stable Diffusion returned no image');
+    const nb = await (await fetch('data:image/png;base64,' + j.images[0])).blob();
+    const old = pn.img; pn.img = await setImage(nb); await save(proj, true); dropImage(old); toast('Spot fixed');
+  } catch (e) { toast(e.message || 'Fix failed', 4500); }
+  JOBS.delete(pn.id); refresh && refresh();
+}
+
 // Drawings of the characters in this panel, as base64 (laptop mode only).
 async function charRefs(proj, pn) {
   if (!(SERVER && S.engine === 'sd' && S.charRef && S.cnModel)) return [];
@@ -448,6 +502,37 @@ async function charRefs(proj, pn) {
     const b = await DB.getImage(c.portrait); if (b) out.push((await blobToData(b)).split(',')[1]);
   }
   return out;
+}
+async function panelBlob(proj, page, pn, seed, onWait) {
+  const box = layoutBoxes(page.panels.length, page.layout, proj.rtl)[page.panels.indexOf(pn)] || { w: 1, h: 1 };
+  const { w, h } = sizeFor(box.w / box.h);
+  const refs = await charRefs(proj, pn);
+  return genImage({ prompt: panelPrompt(proj, pn), negative: negPrompt(proj, pn), w, h, seed, refs }, onWait);
+}
+// Draw 3 versions of a panel and let the user pick one.
+async function drawVariants(proj, page, pn, refresh) {
+  if (JOBS.has(pn.id)) return;
+  if (!pn.desc.trim() && !pn.chars.length) { toast('Describe the panel first (what we see)'); return; }
+  const out = [];
+  try {
+    for (let k = 1; k <= 3; k++) {
+      JOBS.set(pn.id, `Version ${k} of 3…`); refresh && refresh();
+      const seed = rseed();
+      out.push({ seed, blob: await panelBlob(proj, page, pn, seed, s => { JOBS.set(pn.id, `Version ${k} of 3 - waiting ${s}s…`); refresh && refresh(); }) });
+    }
+  } catch (e) { toast(e.message || 'Drawing failed', 4500); }
+  JOBS.delete(pn.id); refresh && refresh();
+  if (!out.length) return;
+  const urls = out.map(o => URL.createObjectURL(o.blob));
+  const ov = document.createElement('div'); ov.className = 'pick';
+  ov.innerHTML = `<div class="pick-in"><h2>Pick the best version</h2><div class="pick-grid">${urls.map((u, i) => `<button data-i="${i}"><img src="${u}" alt="Version ${i + 1}"></button>`).join('')}</div>
+    <button class="btn wide" data-i="-1">Keep the current art</button></div>`;
+  document.body.appendChild(ov);
+  const i = await new Promise(res => ov.onclick = e => { const b = e.target.closest('[data-i]'); if (b) res(+b.dataset.i); });
+  ov.remove(); urls.forEach(u => URL.revokeObjectURL(u));
+  if (i < 0) return;
+  const old = pn.img; pn.img = await setImage(out[i].blob); pn.seed = out[i].seed; await save(proj, true); dropImage(old);
+  refresh && refresh(); toast('Version ' + (i + 1) + ' kept');
 }
 async function drawPanel(proj, page, pn, refresh) {
   if (JOBS.has(pn.id)) return;
@@ -638,6 +723,10 @@ VIEWS.project = async ({ id, tab = 'chapters', fresh }, tok) => {
   frame(p.title || 'Manga', `
     <div class="row"><div class="grow small muted">${esc(styleOf(p).name)} · ${p.rtl ? 'right-to-left' : 'left-to-right'} · ${plural(p.chapters.length, 'chapter')} · ${plural(s.pages, 'page')} · ${s.drawn}/${s.panels} drawn</div></div>
     <div class="row" style="margin:12px 0"><button class="btn" data-act="edit">${ICON.pen} Edit setup</button><button class="btn" data-act="backup">${ICON.save} Save backup</button></div>
+    <div class="row" style="margin:-4px 0 12px"><button class="btn" data-act="pdf">${ICON.book} Export PDF</button><button class="btn" data-act="cbz">${ICON.book} Export comic (CBZ)</button></div>
+    <div id="exp" class="small muted"></div>
+    ${s.drawn >= 4 && (!p.backupAt || p.updated - p.backupAt > 12 * 3600e3) ? `<div class="card" style="border-color:var(--red)"><b>Back up your work.</b> <span class="muted">${p.backupAt ? 'You\'ve made changes since your last backup.' : 'You haven\'t saved a backup of this manga yet.'} Everything lives only on this device - a backup file keeps it safe.</span>
+      <button class="btn wide" data-act="backup" style="margin-top:8px">${ICON.save} Save backup now</button></div>` : ''}
     <div class="tabs" role="tablist"><button role="tab" data-act="tab" data-t="chapters" aria-selected="${tab === 'chapters'}">Chapters</button><button role="tab" data-act="tab" data-t="characters" aria-selected="${tab === 'characters'}">Characters (${p.characters.length})</button></div>
     ${tab === 'chapters' ? chapters + `<button class="btn wide" data-act="addchap" style="margin-top:8px">${ICON.plus} Add a chapter</button>`
       : `${fresh && !p.characters.length ? '<div class="card"><b>Step 2: your cast.</b> <span class="muted">Create your main characters so the AI draws them the same way in every panel. You can skip this and add them later.</span></div>' : ''}
@@ -649,7 +738,9 @@ VIEWS.project = async ({ id, tab = 'chapters', fresh }, tok) => {
   ACT.newchar = () => nav('character', { id, cid: null });
   ACT.edit = () => nav('wizard', { id });
   ACT.read = () => openReader(p, 0);
-  ACT.backup = () => makeBackup(p);
+  ACT.backup = async () => { await makeBackup(p); show(); };
+  ACT.pdf = t => exportManga(p, 'pdf', t, m => { if (live(tok)) $('#exp').textContent = m; });
+  ACT.cbz = t => exportManga(p, 'cbz', t, m => { if (live(tok)) $('#exp').textContent = m; });
   ACT.addchap = () => { p.chapters.push(newChapter(p.chapters.length, p.chapters[0]?.pages.length || 8, p.panelsPerPage || 5)); save(p); show(); };
   for (const im of $$('img[data-img]')) loadImg(im.dataset.img).then(x => { if (x && live(tok)) im.src = x.src; });
 };
@@ -682,7 +773,7 @@ Genre: ${p.genre || 'any'}. Story idea: ${p.synopsis || 'surprise me'}.
 Chapter plan: ${c.summary || '(none - continue the story naturally)'}
 ${beat ? `THIS PAGE (page ${pi + 1}) must show exactly this and nothing more: ${beat}` : ''}
 Characters:\n${castText(p)}
-Previous page:\n${prevTxt}
+${p.characters.some(ch => outfitOf(c, ch)) ? 'Outfits in this chapter (use these, not the usual outfits):\n' + p.characters.filter(ch => outfitOf(c, ch)).map(ch => `- ${ch.name}: ${outfitOf(c, ch)}`).join('\n') + '\n' : ''}Previous page:\n${prevTxt}
 STRICT RULES:
 - Show only what the plan says happens on this page. Do not jump ahead to events of later pages and do not add new events, twists or reveals.
 - Only use the characters listed above, by their exact names. Do not invent new named characters; unnamed background people are fine.
@@ -693,7 +784,7 @@ STRICT RULES:
 - The description must agree with "characters" and "others": do not mention people who are not listed there.
 Write exactly ${pg.panels.length} panels. Keep dialogue short like real manga (max 15 words per bubble, 0-2 bubbles per panel).
 Reply with ONLY this JSON and nothing else:
-{"panels":[{"description":"what is visible in the panel, 1-2 sentences, describe action, setting and expressions","shot":"one of: ${SHOTS.slice(1).map(s => s[1]).join(', ')}","characters":["exact character names in the panel"],"others":"unnamed people visible, with a number, or empty","dialogue":[{"speaker":"name or Narrator","text":"...","type":"speech|thought|shout|narration"}]}]}`);
+{"panels":[{"description":"what is visible in the panel, 1-2 sentences, describe action, setting and expressions","shot":"one of: ${SHOTS.slice(1).map(s => s[1]).join(', ')}","characters":["exact character names in the panel"],"others":"unnamed people visible, with a number, or empty","outfit":"only if someone's clothing changes in this panel (e.g. takes off a jacket), else empty","dialogue":[{"speaker":"name or Narrator","text":"...","type":"speech|thought|shout|narration"}]}]}`);
   const j = parseJSON(txt); const arr = Array.isArray(j.panels) ? j.panels : [];
   if (!arr.length) throw new Error('Story AI gave no panels - try again');
   pg.panels.forEach((pn, i) => {
@@ -704,6 +795,7 @@ Reply with ONLY this JSON and nothing else:
     const names = (a.characters || []).map(n => String(n).toLowerCase());
     pn.chars = p.characters.filter(ch => ch.name && names.some(n => n.includes(ch.name.toLowerCase()) || ch.name.toLowerCase().includes(n))).map(ch => ch.id);
     pn.others = String(a.others || '').trim();
+    pn.outfit = String(a.outfit || '').trim();
     pn.bubbles = (a.dialogue || []).slice(0, 4).map(dl => ({ id: uid(), who: String(dl.speaker || ''), text: String(dl.text || '').trim(),
       kind: BUBBLE_TYPES.some(b => b[0] === dl.type) ? dl.type : (String(dl.speaker).toLowerCase() === 'narrator' ? 'narration' : 'speech') })).filter(b => b.text);
   });
@@ -717,7 +809,10 @@ VIEWS.chapter = async ({ id, ci }, tok) => {
     <textarea id="c-sum" placeholder="Kai arrives in the cursed village and meets Rin…">${esc(c.summary)}</textarea>
     <div class="row"><button class="btn" data-act="plan" id="plan">${ICON.spark} Write chapter plan with AI</button>
     <button class="btn red" data-act="auto">${ICON.spark} Make whole chapter with AI</button></div>
-    <p class="small muted">Make whole chapter: expands your notes into a plan, writes every page's panels and dialogue from it, then draws all the panels.</p>
+    <p class="small muted">Make whole chapter: expands your notes into a page-by-page plan and writes every page's panels and dialogue. Then you check the pages and tap “Draw all empty panels”.</p>
+    ${p.characters.length ? `<details class="adv" ${c.outfits && Object.values(c.outfits).some(Boolean) ? 'open' : ''}><summary>Outfits in this chapter</summary>
+      <p class="small muted">Leave blank for a character's usual outfit. Whatever you write here is used in every panel of this chapter, so clothes stay the same from panel to panel.</p>
+      ${p.characters.map(ch => `<label class="f" for="of-${esc(ch.id)}">${esc(ch.name || 'Unnamed')}</label><input id="of-${esc(ch.id)}" type="text" data-oc="${esc(ch.id)}" value="${esc((c.outfits || {})[ch.id] || '')}" placeholder="usual outfit">`).join('')}</details>` : ''}
     <div class="sec"><h2>Pages</h2><span class="small muted">Tap a page to edit it</span></div>
     <div class="grid">${c.pages.map((pg, i) => `<button class="pg" data-act="page" data-i="${i}"><canvas data-pg="${i}" width="100" height="141"></canvas>Page ${i + 1}</button>`).join('')}</div>
     <div class="row" style="margin-top:16px"><button class="btn" data-act="addpage">${ICON.plus} Add page</button><button class="btn" data-act="export">${ICON.save} Save chapter images</button></div>
@@ -726,6 +821,7 @@ VIEWS.chapter = async ({ id, ci }, tok) => {
     `<button class="btn" data-act="read">${ICON.book} Read</button><button class="btn red" data-act="drawall" id="drawall">${ICON.brush} Draw all empty panels</button>`);
   $('#c-title').oninput = e => { c.title = e.target.value; $('#ttl').textContent = `Ch. ${ci + 1}: ${c.title}`; save(p); };
   $('#c-sum').oninput = e => { c.summary = e.target.value; save(p); };
+  for (const el of $$('[data-oc]')) el.oninput = e => { c.outfits = c.outfits || {}; c.outfits[e.target.dataset.oc] = e.target.value; save(p); };
   ACT.page = t => nav('page', { id, ci, pi: +t.dataset.i });
   ACT.read = () => openReader(p, ci);
   ACT.addpage = () => { c.pages.push(newPage(p.panelsPerPage || 5)); save(p); show(); };
@@ -745,16 +841,17 @@ VIEWS.chapter = async ({ id, ci }, tok) => {
     const redo = c.pages.some(written) && confirm('Some pages already have panel descriptions. Rewrite them too?\n\nOK = rewrite every page\nCancel = only fill empty pages');
     t.disabled = true; const st = m => { if (live(tok)) $('#bulk').textContent = m; };
     try {
-      if (redo || !c.pages.some(written)) { st('Step 1/3: planning the chapter…'); await planChapter(p, ci); save(p); }
+      if (redo || !c.pages.some(written)) { st('Step 1/2: planning the chapter…'); await planChapter(p, ci); save(p); }
       if (live(tok)) { $('#c-title').value = c.title; $('#c-sum').value = c.summary; }
       for (let i = 0; i < c.pages.length; i++) {
         if (!redo && written(c.pages[i])) continue;
-        st(`Step 2/3: writing page ${i + 1} of ${c.pages.length}…`); await writePage(p, ci, i); save(p);
+        st(`Step 2/2: writing page ${i + 1} of ${c.pages.length}…`); await writePage(p, ci, i); save(p);
         const cv = $(`canvas[data-pg="${i}"]`); if (cv && live(tok)) renderPage(cv, p, c.pages[i], 0.2);
       }
       await flushSaves();
-      if (!live(tok)) return toast('Chapter written. Open it again to draw the panels.', 4500);
-      st('Step 3/3: drawing…'); t.disabled = false; await ACT.drawall($('#drawall'));
+      if (!live(tok)) return toast('Chapter written. Open it to check the pages, then draw.', 4500);
+      st('Pages written. Check them first: tap a page to read and fix its panels. When it looks right, tap “Draw all empty panels”.');
+      toast('Chapter written - check the pages, then tap Draw all empty panels', 5000);
     } catch (e) { toast(e.message, 5000); st('Stopped: ' + e.message + ' - tap the button again to continue.'); }
     if (live(tok)) t.disabled = false;
   };
@@ -795,6 +892,8 @@ VIEWS.page = async ({ id, ci, pi }, tok) => {
       <label class="f">Who is in it</label><div class="chips">${charChips(pn)}</div>
       <label class="f" for="o-${pn.id}">Others in the panel <small>(enemies, crowd - with how many)</small></label>
       <input id="o-${pn.id}" type="text" data-pid="${pn.id}" data-k="others" value="${esc(pn.others || '')}" placeholder="3 masked gang thugs with pipes">
+      <label class="f" for="w-${pn.id}">Outfit change in this panel <small>(optional)</small></label>
+      <input id="w-${pn.id}" type="text" data-pid="${pn.id}" data-k="outfit" value="${esc(pn.outfit || '')}" placeholder="Mira has taken her jacket off">
       <label class="f" for="s-${pn.id}">Camera shot</label>
       <select id="s-${pn.id}" data-pid="${pn.id}" data-k="shot">${SHOTS.map(s => `<option value="${s[0]}" ${pn.shot === s[0] ? 'selected' : ''}>${esc(s[1])}</option>`).join('')}</select>
       <label class="f">Speech bubbles <small>(up to 4 show per panel)</small></label>
@@ -805,6 +904,8 @@ VIEWS.page = async ({ id, ci, pi }, tok) => {
       <div id="im-${pn.id}">${pn.img ? `<img class="thumb" data-img="${pn.img}" alt="Panel ${i + 1} art">` : ''}</div>
       <div class="row" style="margin-top:10px">
         <button class="btn ${pn.img ? '' : 'red'}" data-act="draw" data-pid="${pn.id}" ${job ? 'disabled' : ''}>${ICON.brush} ${pn.img ? 'Redraw' : 'Draw panel'}</button>
+        <button class="btn" data-act="try3" data-pid="${pn.id}" ${job ? 'disabled' : ''}>${ICON.spark} Try 3 versions</button>
+        ${pn.img && SERVER && S.engine === 'sd' ? `<button class="btn" data-act="fix" data-pid="${pn.id}" ${job ? 'disabled' : ''}>${ICON.brush} Fix a spot</button>` : ''}
         ${pn.img ? `<button class="btn" data-act="rmimg" data-pid="${pn.id}">${ICON.trash} Remove art</button>` : ''}
       </div>
       <details class="adv"><summary>Fine-tune</summary>
@@ -859,6 +960,8 @@ VIEWS.page = async ({ id, ci, pi }, tok) => {
   ACT.delbub = t => { const pn = findPn(t.dataset.pid); pn.bubbles.splice(+t.dataset.k, 1); save(p); refreshCard(pn); };
   ACT.rmimg = t => { const pn = findPn(t.dataset.pid); dropImage(pn.img); pn.img = null; save(p); refreshCard(pn); };
   ACT.draw = t => { const pn = findPn(t.dataset.pid); drawPanel(p, pg, pn, () => refreshCard(pn)); };
+  ACT.try3 = t => { const pn = findPn(t.dataset.pid); drawVariants(p, pg, pn, () => { if (live(tok)) refreshCard(pn); }); };
+  ACT.fix = t => { const pn = findPn(t.dataset.pid); fixSpot(p, pn, () => { if (live(tok)) refreshCard(pn); }); };
   ACT.drawpage = async t => {
     const todo = pg.panels.filter(x => x.desc.trim() || x.chars.length);
     if (!todo.length) return toast('Describe at least one panel first, or tap “Write this page with AI”.', 4000);
@@ -1019,12 +1122,69 @@ async function openReader(p, ci) {
   paint(0);
 }
 
+/* ============ export: PDF and CBZ (comic archive) ============ */
+const enc = new TextEncoder();
+const CRC = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
+function crc32(u) { let c = 0xFFFFFFFF; for (let i = 0; i < u.length; i++) c = CRC[(c ^ u[i]) & 255] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; }
+function makeZip(files) { // [{ name, data: Uint8Array }] stored (no compression) - fine for images
+  const parts = [], central = []; let off = 0;
+  for (const f of files) {
+    const nm = enc.encode(f.name), crc = crc32(f.data), h = new DataView(new ArrayBuffer(30));
+    h.setUint32(0, 0x04034b50, true); h.setUint16(4, 20, true); h.setUint32(14, crc, true); h.setUint32(18, f.data.length, true); h.setUint32(22, f.data.length, true); h.setUint16(26, nm.length, true);
+    parts.push(new Uint8Array(h.buffer), nm, f.data);
+    const c = new DataView(new ArrayBuffer(46));
+    c.setUint32(0, 0x02014b50, true); c.setUint16(4, 20, true); c.setUint16(6, 20, true); c.setUint32(16, crc, true); c.setUint32(20, f.data.length, true); c.setUint32(24, f.data.length, true); c.setUint16(28, nm.length, true); c.setUint32(42, off, true);
+    central.push(new Uint8Array(c.buffer), nm); off += 30 + nm.length + f.data.length;
+  }
+  const csize = central.reduce((a, b) => a + b.length, 0), e = new DataView(new ArrayBuffer(22));
+  e.setUint32(0, 0x06054b50, true); e.setUint16(8, files.length, true); e.setUint16(10, files.length, true); e.setUint32(12, csize, true); e.setUint32(16, off, true);
+  return new Blob([...parts, ...central, new Uint8Array(e.buffer)], { type: 'application/vnd.comicbook+zip' });
+}
+function makePdf(pages, title) { // [{ jpg: Uint8Array, w, h }] one image per page
+  const chunks = [], offs = []; let len = 0;
+  const add = x => { const u = typeof x === 'string' ? enc.encode(x) : x; chunks.push(u); len += u.length; };
+  const obj = (n, body) => { offs[n] = len; add(`${n} 0 obj\n`); body(); add('\nendobj\n'); };
+  add('%PDF-1.4\n%\xff\xff\n');
+  const n = pages.length, kids = pages.map((_, i) => `${3 + i * 3} 0 R`).join(' ');
+  obj(1, () => add('<< /Type /Catalog /Pages 2 0 R >>'));
+  obj(2, () => add(`<< /Type /Pages /Count ${n} /Kids [${kids}] >>`));
+  pages.forEach((pg, i) => {
+    const P = 3 + i * 3, W = (pg.w * 0.75).toFixed(2), H = (pg.h * 0.75).toFixed(2), cs = `q ${W} 0 0 ${H} 0 0 cm /Im0 Do Q`;
+    obj(P, () => add(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${W} ${H}] /Resources << /XObject << /Im0 ${P + 2} 0 R >> >> /Contents ${P + 1} 0 R >>`));
+    obj(P + 1, () => add(`<< /Length ${cs.length} >>\nstream\n${cs}\nendstream`));
+    obj(P + 2, () => { add(`<< /Type /XObject /Subtype /Image /Width ${pg.w} /Height ${pg.h} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${pg.jpg.length} >>\nstream\n`); add(pg.jpg); add('\nendstream'); });
+  });
+  const total = 3 + n * 3, info = total; obj(info, () => add(`<< /Title (${String(title).replace(/[()\\]/g, '')}) /Producer (Panel Forge) >>`));
+  const x = len; add(`xref\n0 ${total + 1}\n0000000000 65535 f \n`);
+  for (let i = 1; i <= total; i++) add(String(offs[i]).padStart(10, '0') + ' 00000 n \n');
+  add(`trailer\n<< /Size ${total + 1} /Root 1 0 R /Info ${info} 0 R >>\nstartxref\n${x}\n%%EOF`);
+  return new Blob(chunks, { type: 'application/pdf' });
+}
+async function exportManga(p, kind, btn, status) {
+  const all = []; p.chapters.forEach((c, ci) => c.pages.forEach((pg, pi) => all.push([ci, pi, pg])));
+  if (!all.length) return toast('Nothing to export yet');
+  btn.disabled = true; const cv = document.createElement('canvas'); const out = [];
+  try {
+    for (let k = 0; k < all.length; k++) {
+      const [ci, pi, pg] = all[k]; status(`Preparing page ${k + 1} of ${all.length}…`);
+      await renderPage(cv, p, pg, 1.5, false);
+      const b = await new Promise(r => cv.toBlob(r, kind === 'pdf' ? 'image/jpeg' : 'image/png', 0.9));
+      out.push({ name: `ch${String(ci + 1).padStart(2, '0')}-p${String(pi + 1).padStart(3, '0')}.${kind === 'pdf' ? 'jpg' : 'png'}`, data: new Uint8Array(await b.arrayBuffer()), w: cv.width, h: cv.height });
+      await sleep(0);
+    }
+    const blob = kind === 'pdf' ? makePdf(out.map(o => ({ jpg: o.data, w: o.w, h: o.h })), p.title || 'Manga') : makeZip(out);
+    download(blob, `${fname(p.title)}.${kind}`); status(''); toast(kind === 'pdf' ? 'PDF saved to Downloads' : 'Comic file saved to Downloads');
+  } catch (e) { status(''); toast('Export failed: ' + e.message, 4500); }
+  btn.disabled = false;
+}
+
 /* ============ backup / restore ============ */
 const blobToData = b => new Promise(r => { const f = new FileReader(); f.onload = () => r(f.result); f.readAsDataURL(b); });
 async function makeBackup(p) {
   toast('Packing backup…');
   const images = {};
   for (const idv of imagesIn(p)) { const b = await DB.getImage(idv); if (b) images[idv] = await blobToData(b); }
+  p.backupAt = Date.now(); await save(p, true); p.updated = p.backupAt;
   download(new Blob([JSON.stringify({ app: 'panel-forge', v: 1, project: p, images })], { type: 'application/json' }), `${fname(p.title)}-backup.json`);
   toast('Backup saved to Downloads');
 }

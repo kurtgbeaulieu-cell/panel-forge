@@ -14,13 +14,11 @@ Your laptop/PC does the drawing and writing; you still use the app on your phone
 - **Python 3** (python.org; on Windows tick "Add python to PATH").
 
 ### 2. Start Panel Forge on the laptop
-Download this repo (Code > Download ZIP), unzip it, open a terminal in the folder and run:
+Download this repo (Code > Download ZIP) and unzip it. Then double-click:
+- **Windows:** `Start Panel Forge.bat`
+- **Mac:** `Start Panel Forge.command` (the first time: right-click > Open)
 
-```
-python server.py
-```
-
-It prints an address like `http://192.168.1.23:8800`. Keep the window open.
+(Or in a terminal: `python server.py`.) It prints an address like `http://192.168.1.23:8800` and opens the app on the laptop. Keep the window open.
 
 ### 3. Open it on your phone
 - Phone on the **same Wi-Fi**, open that address in Chrome. Settings should say *Laptop server connected*.
@@ -42,3 +40,8 @@ Each character's drawing is sent with every panel they appear in, so their face,
 pose, action and clothing follow the scene. Needs ControlNet (built into Forge) and an **IP-Adapter** model in its
 ControlNet models folder - a "plus face" or "FaceID" model keeps the face but lets outfits change.
 In the app: Settings > Character reference > **Find IP-Adapter models on laptop**. Lower *Strength* gives more freedom to change pose/outfit.
+
+## Use laptop mode away from home (free)
+Install [Tailscale](https://tailscale.com) on the laptop **and** the phone and sign in to the same account on both.
+Start Panel Forge as usual: it also prints an *Away from home (Tailscale)* address (`http://100.x.y.z:8800`).
+Open that on your phone from anywhere - the laptop just needs to be on and running Panel Forge.

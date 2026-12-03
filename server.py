@@ -9,7 +9,7 @@ Your phone opens http://<laptop-ip>:8800 on the same Wi-Fi.
 Only needs Python 3.8+ (no extra packages):  python server.py
 Options: --port 8800  --sd http://127.0.0.1:7860  --ollama http://127.0.0.1:11434
 """
-import argparse, json, mimetypes, os, socket, sys, urllib.error, urllib.request
+import argparse, json, mimetypes, os, socket, subprocess, sys, urllib.error, urllib.request, webbrowser
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -24,6 +24,23 @@ def reachable(url, path):
             return r.status < 500
     except Exception:
         return False
+
+
+def tailscale_ip():
+    """Tailscale address (100.x.y.z) if Tailscale is installed - lets the phone connect from anywhere."""
+    try:
+        out = subprocess.run(['tailscale', 'ip', '-4'], capture_output=True, text=True, timeout=3).stdout.split()
+        return out[0] if out else ''
+    except Exception:
+        pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]; a, b = (int(x) for x in ip.split('.')[:2])
+            if a == 100 and 64 <= b <= 127:
+                return ip
+    except Exception:
+        pass
+    return ''
 
 
 def lan_ip():
@@ -110,6 +127,7 @@ def main():
     ap.add_argument('--sd', default='http://127.0.0.1:7860', help='Stable Diffusion (Forge/AUTOMATIC1111) address')
     ap.add_argument('--ollama', default='http://127.0.0.1:11434', help='Ollama address')
     ap.add_argument('-v', '--verbose', action='store_true')
+    ap.add_argument('--no-browser', action='store_true', help='do not open the app on this computer')
     ARGS = ap.parse_args()
     mimetypes.add_type('application/manifest+json', '.webmanifest')
     mimetypes.add_type('text/javascript', '.js')
@@ -117,10 +135,18 @@ def main():
     ip = lan_ip()
     print('Panel Forge laptop server is running.\n')
     print('  On your phone (same Wi-Fi), open:  http://%s:%d' % (ip, ARGS.port))
+    ts = tailscale_ip()
+    if ts:
+        print('  Away from home (Tailscale):        http://%s:%d' % (ts, ARGS.port))
     print('  On this computer:                  http://localhost:%d\n' % ARGS.port)
     print('  Stable Diffusion: %s  (%s)' % (ARGS.sd, 'found' if reachable(ARGS.sd, '/sdapi/v1/options') else 'not running yet - start it with --api'))
     print('  Ollama:           %s  (%s)' % (ARGS.ollama, 'found' if reachable(ARGS.ollama, '/api/tags') else 'not running yet'))
     print('\nKeep this window open while you use the app. Press Ctrl+C to stop.')
+    if not ARGS.no_browser:
+        try:
+            webbrowser.open('http://localhost:%d' % ARGS.port)
+        except Exception:
+            pass
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
