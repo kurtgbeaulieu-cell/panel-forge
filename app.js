@@ -303,6 +303,22 @@ function drawBubble(ctx, b, box, slot) {
   return { cx, cy, rx: narr ? rx : rx * (b.kind === 'shout' ? 1.24 : 1), ry: narr ? ry : ry * (b.kind === 'shout' ? 1.24 : 1), tipX: tail ? tipX : null, tipY: tail ? tipY : null };
 }
 
+// Sound effects: big outlined manga lettering ("BAM!", "WHOOSH") on top of the art.
+function drawSfx(ctx, fx, box) {
+  const t = String(fx.text || '').trim().toUpperCase(); if (!t) return null;
+  const fs = clamp(box.w / 6, 40, 130) * clamp(+fx.size || 1, 0.4, 3);
+  const cx = box.x + clamp(fx.px == null ? 0.5 : +fx.px, 0, 1) * box.w, cy = box.y + clamp(fx.py == null ? 0.45 : +fx.py, 0, 1) * box.h;
+  const rot = (fx.rot == null ? -10 : +fx.rot) * Math.PI / 180;
+  ctx.save(); ctx.translate(cx, cy); ctx.rotate(rot);
+  ctx.font = `400 ${fs}px "Dela Gothic One", Impact, Arial Black, sans-serif`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.lineJoin = 'round'; ctx.lineWidth = fs * 0.22; ctx.strokeStyle = '#000'; ctx.strokeText(t, 0, 0);
+  ctx.lineWidth = fs * 0.08; ctx.strokeStyle = '#fff'; ctx.strokeText(t, 0, 0);
+  ctx.fillStyle = fx.red ? '#d7261e' : '#000'; ctx.fillText(t, 0, 0);
+  const w = ctx.measureText(t).width; ctx.restore();
+  const rx = (Math.abs(Math.cos(rot)) * w + Math.abs(Math.sin(rot)) * fs) / 2 + 8, ry = (Math.abs(Math.sin(rot)) * w + Math.abs(Math.cos(rot)) * fs) / 2 + 8;
+  return { cx, cy, rx, ry, tipX: null, tipY: null };
+}
+
 let fontsReady = null;
 async function renderPage(canvas, proj, page, scale = 1, placeholders = true) {
   if (!fontsReady) fontsReady = Promise.race([document.fonts.load('700 24px "Comic Neue"').catch(() => {}), sleep(1500)]);
@@ -318,14 +334,16 @@ async function renderPage(canvas, proj, page, scale = 1, placeholders = true) {
     const b = boxes[i]; const im = imgs[i];
     ctx.save(); ctx.beginPath(); ctx.rect(b.x, b.y, b.w, b.h); ctx.clip();
     if (im) {
-      const s = Math.max(b.w / im.width, b.h / im.height), w = im.width * s, h = im.height * s;
-      ctx.drawImage(im, b.x + (b.w - w) / 2, b.y + (b.h - h) / 2, w, h);
+      const cr = pn.crop || {}, z = clamp(+cr.z || 1, 1, 3), ox = clamp(+cr.x || 0, -1, 1), oy = clamp(+cr.y || 0, -1, 1);
+      const s = Math.max(b.w / im.width, b.h / im.height) * z, w = im.width * s, h = im.height * s;
+      ctx.drawImage(im, b.x + (b.w - w) / 2 - ox * (w - b.w) / 2, b.y + (b.h - h) / 2 - oy * (h - b.h) / 2, w, h);
     } else if (placeholders) {
       ctx.fillStyle = '#efeee9'; ctx.fillRect(b.x, b.y, b.w, b.h);
       ctx.fillStyle = '#b9b6ad'; ctx.font = '400 64px "Dela Gothic One", Arial'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
       ctx.fillText(String(i + 1), b.x + b.w / 2, b.y + b.h / 2);
     }
-    pn.bubbles.slice(0, 4).forEach((bb, k) => { const g = drawBubble(ctx, bb, b, slots[k]); if (g) hits.push({ i, k, box: b, ...g }); });
+    (pn.sfx || []).forEach((fx, k) => { const g = drawSfx(ctx, fx, b); if (g) hits.push({ i, k, type: 'sfx', box: b, ...g }); });
+    pn.bubbles.slice(0, 4).forEach((bb, k) => { const g = drawBubble(ctx, bb, b, slots[k]); if (g) hits.push({ i, k, type: 'bub', box: b, ...g }); });
     ctx.restore();
     ctx.lineWidth = 5; ctx.strokeStyle = '#000'; ctx.strokeRect(b.x, b.y, b.w, b.h);
   });
@@ -579,6 +597,26 @@ async function drawVariants(proj, page, pn, refresh) {
   snap(proj, 'pick version'); setPanelArt(pn, await setImage(out[i].blob)); pn.seed = out[i].seed; await save(proj, true);
   refresh && refresh(); toast('Version ' + (i + 1) + ' kept');
 }
+/* Drawing queue: panels draw one after another in the background, even while you move around the app. */
+const QUEUE = []; let qRunning = false, wakeLock = null, VIEW_HOOK = null;
+function queueBadge() { const b = $('#qbadge'); if (!b) return; const n = QUEUE.length + (qRunning ? 1 : 0); b.hidden = !n; b.textContent = n ? `Drawing · ${n} left` : ''; }
+function enqueue(proj, page, pn) {
+  if (JOBS.has(pn.id) || QUEUE.some(q => q.pn === pn)) return false;
+  QUEUE.push({ proj, page, pn }); JOBS.set(pn.id, 'Queued'); queueBadge(); runQueue(); return true;
+}
+async function runQueue() {
+  if (qRunning) return; qRunning = true;
+  try { if (navigator.wakeLock) wakeLock = await navigator.wakeLock.request('screen'); } catch (e) {}
+  while (QUEUE.length) {
+    const { proj, page, pn } = QUEUE.shift(); JOBS.delete(pn.id); queueBadge();
+    await drawPanel(proj, page, pn, () => { VIEW_HOOK && VIEW_HOOK(pn, page); });
+    VIEW_HOOK && VIEW_HOOK(pn, page);
+  }
+  qRunning = false; queueBadge(); try { wakeLock && wakeLock.release(); } catch (e) {} wakeLock = null;
+  toast('All queued panels are drawn');
+}
+function cancelQueue() { QUEUE.splice(0).forEach(q => JOBS.delete(q.pn.id)); queueBadge(); toast('Queue cleared - the panel being drawn now will finish'); }
+
 async function drawPanel(proj, page, pn, refresh) {
   if (JOBS.has(pn.id)) return;
   if (!pn.desc.trim() && !pn.chars.length) { toast('Describe the panel first (what we see)'); return; }
@@ -607,6 +645,7 @@ function back() { if (stack.length > 1) history.back(); }
 window.addEventListener('popstate', () => { if (stack.length > 1) { stack.pop(); show(); } });
 $('#back').onclick = back;
 $('#undobtn').onclick = undo;
+$('#qbadge').onclick = () => { if (QUEUE.length && confirm(`Stop the drawing queue? ${plural(QUEUE.length, 'panel')} waiting will not be drawn.`)) cancelQueue(); };
 $('#savebtn').onclick = async () => {
   const cur = stack[stack.length - 1]; const p = cur && cur.params && cur.params.id && getProj(cur.params.id);
   const a = document.activeElement; if (a && a.blur && MAIN.contains(a)) a.blur(); // commit the field being typed in
@@ -625,7 +664,7 @@ function frame(title, html, bar = '') {
   MAIN.innerHTML = html; BAR.innerHTML = bar ? `<div class="bar">${bar}</div>` : '';
 }
 async function show() {
-  const tok = ++viewToken; ACT = {}; setTimeout(updUndo, 0);
+  const tok = ++viewToken; ACT = {}; VIEW_HOOK = null; setTimeout(updUndo, 0);
   const cur = stack[stack.length - 1]; window.scrollTo(0, 0);
   const V = VIEWS[cur.name] || VIEWS.home;
   try { await V(cur.params, tok); } catch (e) { console.error(e); frame('Oops', `<div class="card">Something went wrong: ${esc(e.message)}</div>`); }
@@ -912,15 +951,11 @@ VIEWS.chapter = async ({ id, ci }, tok) => {
   ACT.drawall = async t => {
     const todo = []; c.pages.forEach(pg => pg.panels.forEach(x => { if (!x.img && (x.desc.trim() || x.chars.length)) todo.push([pg, x]); }));
     if (!todo.length) return toast('No empty panels with a description. Write panel descriptions first (or use “Write this page with AI”).', 4500);
-    t.disabled = true; let n = 0;
-    for (const [pg, x] of todo) {
-      if (!live(tok)) break;
-      n++; $('#bulk').textContent = `Drawing panel ${n} of ${todo.length}… keep this screen open.`;
-      await drawPanel(p, pg, x, () => { const s = JOBS.get(x.id); if (s && live(tok)) $('#bulk').textContent = `Panel ${n} of ${todo.length}: ${s}`; });
-      const cv = $(`canvas[data-pg="${c.pages.indexOf(pg)}"]`); if (cv) renderPage(cv, p, pg, 0.2);
-    }
-    if (live(tok)) { $('#bulk').textContent = 'Done.'; t.disabled = false; }
+    const n = todo.filter(([pg, x]) => enqueue(p, pg, x)).length;
+    $('#bulk').innerHTML = `${plural(n, 'panel')} added to the drawing queue. You can keep working - they draw in the background. <button class="btn" data-act="qstop" style="margin-top:6px">Stop queue</button>`;
   };
+  ACT.qstop = cancelQueue;
+  VIEW_HOOK = (pn, page) => { if (!live(tok)) return; const i = c.pages.indexOf(page); const cv = i >= 0 && $(`canvas[data-pg="${i}"]`); if (cv) renderPage(cv, p, page, 0.2); };
   for (const cv of $$('canvas[data-pg]')) { if (!live(tok)) break; await renderPage(cv, p, c.pages[+cv.dataset.pg], 0.2); }
 };
 
@@ -947,6 +982,11 @@ VIEWS.page = async ({ id, ci, pi }, tok) => {
         <select data-pid="${pn.id}" data-bk="${k}" aria-label="Bubble type">${BUBBLE_TYPES.map(t => `<option value="${t[0]}" ${b.kind === t[0] ? 'selected' : ''}>${t[1]}</option>`).join('')}</select>
         <button class="ib" data-act="delbub" data-pid="${pn.id}" data-k="${k}" aria-label="Remove bubble">${ICON.x}</button></div>`).join('')}
       <button class="btn" data-act="addbub" data-pid="${pn.id}" style="margin-top:8px">${ICON.plus} Add bubble</button>
+      <label class="f">Sound effects <small>(drag them on the page)</small></label>
+      ${(pn.sfx || []).map((fx, k) => `<div class="bub"><input type="text" data-pid="${pn.id}" data-fx="${k}" value="${esc(fx.text)}" placeholder="BAM!">
+        <button class="ib" data-act="fxred" data-pid="${pn.id}" data-k="${k}" aria-label="Red or black" aria-pressed="${!!fx.red}" style="color:${fx.red ? '#d7261e' : 'inherit'}">●</button>
+        <button class="ib" data-act="delfx" data-pid="${pn.id}" data-k="${k}" aria-label="Remove sound effect">${ICON.x}</button></div>`).join('')}
+      <button class="btn" data-act="addfx" data-pid="${pn.id}" style="margin-top:8px">${ICON.plus} Add sound effect</button>
       <div id="im-${pn.id}">${pn.img ? `<img class="thumb" data-img="${pn.img}" alt="Panel ${i + 1} art">` : ''}</div>
       ${(pn.hist || []).length ? `<details class="adv"><summary>Earlier versions (${pn.hist.length})</summary><p class="small muted">Tap one to switch back to it. The current art is kept here too.</p>
         <div class="hist">${pn.hist.map((h, k) => `<button data-act="hist" data-pid="${pn.id}" data-k="${k}" aria-label="Use version ${k + 1}"><img data-img="${h}" alt=""></button>`).join('')}</div></details>` : ''}
@@ -958,6 +998,11 @@ VIEWS.page = async ({ id, ci, pi }, tok) => {
       </div>
       <details class="adv"><summary>Fine-tune</summary>
         <label class="row small" style="min-height:44px"><input type="checkbox" data-pid="${pn.id}" data-k="lock" ${pn.lock ? 'checked' : ''} style="width:22px;height:22px"> Keep the same look when redrawing (lock seed ${pn.seed})</label>
+        ${pn.img ? `<label class="f">Frame the art <small>(zoom and slide it inside the panel)</small></label>
+        <div class="crop"><label class="small">Zoom<input type="range" min="1" max="3" step="0.05" data-pid="${pn.id}" data-crop="z" value="${(pn.crop && pn.crop.z) || 1}"></label>
+        <label class="small">Left ↔ right<input type="range" min="-1" max="1" step="0.02" data-pid="${pn.id}" data-crop="x" value="${(pn.crop && pn.crop.x) || 0}"></label>
+        <label class="small">Up ↕ down<input type="range" min="-1" max="1" step="0.02" data-pid="${pn.id}" data-crop="y" value="${(pn.crop && pn.crop.y) || 0}"></label>
+        <button class="btn" data-act="cropreset" data-pid="${pn.id}">Reset framing</button></div>` : ''}
         <label class="f" for="x-${pn.id}">Extra art tags</label><input id="x-${pn.id}" type="text" data-pid="${pn.id}" data-k="extra" value="${esc(pn.extra)}" placeholder="rain, neon signs, dramatic lighting">
       </details></div>`;
   };
@@ -979,7 +1024,7 @@ VIEWS.page = async ({ id, ci, pi }, tok) => {
   const pv = $('#pv'); let pvT;
   let sel = null; // selected bubble { pn, k }
   const overlay = () => {
-    const h = sel && (pv._hits || []).find(x => pg.panels[x.i] === sel.pn && x.k === sel.k); if (!h) return;
+    const h = sel && (pv._hits || []).find(x => pg.panels[x.i] === sel.pn && x.k === sel.k && x.type === sel.type); if (!h) return;
     const g = pv.getContext('2d'); g.save(); g.setTransform(1, 0, 0, 1, 0, 0);
     g.setLineDash([10, 7]); g.lineWidth = 3; g.strokeStyle = '#d7261e'; g.strokeRect(h.cx - h.rx - 6, h.cy - h.ry - 6, (h.rx + 6) * 2, (h.ry + 6) * 2);
     if (h.tipX != null) { g.setLineDash([]); g.fillStyle = '#d7261e'; g.beginPath(); g.arc(h.tipX, h.tipY, 13, 0, 7); g.fill(); g.strokeStyle = '#fff'; g.stroke(); }
@@ -987,29 +1032,32 @@ VIEWS.page = async ({ id, ci, pi }, tok) => {
   };
   const redraw = (delay = 350) => { clearTimeout(pvT); pvT = setTimeout(async () => { if (!live(tok)) return; await renderPage(pv, p, pg, 1); overlay(); }, delay); };
   const bubBar = () => {
-    $('#bubbar').innerHTML = sel ? `<span class="grow">Bubble selected: drag to move${(pv._hits || []).some(x => pg.panels[x.i] === sel.pn && x.k === sel.k && x.tipX != null) ? ', drag the red dot to aim the tail' : ''}.</span>
+    $('#bubbar').innerHTML = sel ? `<span class="grow">${sel.type === 'sfx' ? 'Sound effect' : 'Bubble'} selected: drag to move${(pv._hits || []).some(x => pg.panels[x.i] === sel.pn && x.k === sel.k && x.type === sel.type && x.tipX != null) ? ', drag the red dot to aim the tail' : ''}.</span>
       <button class="btn" data-act="bsz" data-d="-1" aria-label="Smaller">A−</button><button class="btn" data-act="bsz" data-d="1" aria-label="Bigger">A+</button>
+      ${sel.type === 'sfx' ? '<button class="btn" data-act="brot" aria-label="Tilt">⟳ Tilt</button>' : ''}
       <button class="btn" data-act="breset">Reset</button><button class="btn" data-act="bdone">Done</button>`
       : '<span id="bubhint">Tip: drag a speech bubble on the page to move it.</span>';
   };
-  ACT.bsz = t => { if (!sel) return; snap(p, 'bubble size'); const b = sel.pn.bubbles[sel.k]; b.size = clamp(Math.round(((+b.size || 1) + 0.15 * +t.dataset.d) * 100) / 100, 0.5, 2.2); save(p); redraw(0); };
-  ACT.breset = () => { if (!sel) return; snap(p, 'bubble reset'); const b = sel.pn.bubbles[sel.k]; delete b.px; delete b.py; delete b.tx; delete b.ty; delete b.size; save(p); redraw(0); };
+  const selItem = () => sel && (sel.type === 'sfx' ? sel.pn.sfx[sel.k] : sel.pn.bubbles[sel.k]);
+  ACT.brot = () => { const f = selItem(); if (!f) return; snap(p, 'tilt'); const r = f.rot == null ? -10 : +f.rot; f.rot = r >= 20 ? -20 : r + 10; save(p); redraw(0); };
+  ACT.bsz = t => { if (!sel) return; snap(p, 'size'); const b = selItem(); b.size = clamp(Math.round(((+b.size || 1) + 0.15 * +t.dataset.d) * 100) / 100, 0.5, 2.2); save(p); redraw(0); };
+  ACT.breset = () => { if (!sel) return; snap(p, 'reset'); const b = selItem(); delete b.px; delete b.py; delete b.tx; delete b.ty; delete b.size; delete b.rot; save(p); redraw(0); };
   ACT.bdone = () => { sel = null; bubBar(); redraw(0); };
   { // drag bubbles / tails on the page preview
     let drag = null;
     const pt = e => { const r = pv.getBoundingClientRect(); return [(e.clientX - r.left) * PW / r.width, (e.clientY - r.top) * PH / r.height]; };
     pv.addEventListener('pointerdown', e => {
       const [x, y] = pt(e); const hits = pv._hits || [];
-      const tip = sel && hits.find(h => pg.panels[h.i] === sel.pn && h.k === sel.k && h.tipX != null && Math.hypot(x - h.tipX, y - h.tipY) < 34);
+      const tip = sel && hits.find(h => pg.panels[h.i] === sel.pn && h.k === sel.k && h.type === sel.type && h.tipX != null && Math.hypot(x - h.tipX, y - h.tipY) < 34);
       const h = tip || [...hits].reverse().find(h => ((x - h.cx) / (h.rx + 8)) ** 2 + ((y - h.cy) / (h.ry + 8)) ** 2 <= 1);
       if (!h) { if (sel) { sel = null; bubBar(); redraw(0); } return; }
-      e.preventDefault(); pv.setPointerCapture(e.pointerId); snap(p, tip ? 'aim tail' : 'move bubble');
-      sel = { pn: pg.panels[h.i], k: h.k }; bubBar();
+      e.preventDefault(); pv.setPointerCapture(e.pointerId); snap(p, tip ? 'aim tail' : 'move');
+      sel = { pn: pg.panels[h.i], k: h.k, type: h.type }; bubBar();
       drag = { tip: !!tip, box: h.box, dx: x - h.cx, dy: y - h.cy };
       redraw(0);
     });
     pv.addEventListener('pointermove', e => {
-      if (!drag) return; const [x, y] = pt(e); const b = sel.pn.bubbles[sel.k], bx = drag.box;
+      if (!drag) return; const [x, y] = pt(e); const b = selItem(), bx = drag.box;
       if (drag.tip) { b.tx = clamp((x - bx.x) / bx.w, 0.02, 0.98); b.ty = clamp((y - bx.y) / bx.h, 0.02, 0.98); }
       else { b.px = clamp((x - drag.dx - bx.x) / bx.w, 0, 1); b.py = clamp((y - drag.dy - bx.y) / bx.h, 0, 1); }
       renderPage(pv, p, pg, 1).then(overlay);
@@ -1033,6 +1081,8 @@ VIEWS.page = async ({ id, ci, pi }, tok) => {
     else if (t.dataset.k) pn[t.dataset.k] = t.value;
     else if (t.dataset.b !== undefined) pn.bubbles[+t.dataset.b].text = t.value;
     else if (t.dataset.bk !== undefined) pn.bubbles[+t.dataset.bk].kind = t.value;
+    else if (t.dataset.fx !== undefined) pn.sfx[+t.dataset.fx].text = t.value;
+    else if (t.dataset.crop) { pn.crop = pn.crop || {}; pn.crop[t.dataset.crop] = +t.value; save(p); redraw(30); return; }
     save(p); redraw();
   });
   bindSteppers((k, v) => {
@@ -1045,6 +1095,10 @@ VIEWS.page = async ({ id, ci, pi }, tok) => {
   ACT.next = () => nav('page', { id, ci, pi: pi + 1 }, true);
   ACT.pchar = t => { const pn = findPn(t.dataset.pid); const cid = t.dataset.cid; pn.chars = pn.chars.includes(cid) ? pn.chars.filter(x => x !== cid) : [...pn.chars, cid]; t.setAttribute('aria-pressed', pn.chars.includes(cid)); save(p); };
   ACT.addbub = t => { const pn = findPn(t.dataset.pid); pn.bubbles.push({ id: uid(), text: '', kind: 'speech', who: '' }); save(p); refreshCard(pn); $(`#pn-${pn.id} textarea[data-b="${pn.bubbles.length - 1}"]`)?.focus(); };
+  ACT.addfx = t => { const pn = findPn(t.dataset.pid); snap(p, 'add sound effect'); pn.sfx = pn.sfx || []; pn.sfx.push({ text: '', red: false }); save(p); refreshCard(pn); $(`#pn-${pn.id} input[data-fx="${pn.sfx.length - 1}"]`)?.focus(); };
+  ACT.delfx = t => { const pn = findPn(t.dataset.pid); snap(p, 'delete sound effect'); pn.sfx.splice(+t.dataset.k, 1); if (sel && sel.type === 'sfx') sel = null; bubBar(); save(p); refreshCard(pn); };
+  ACT.fxred = t => { const pn = findPn(t.dataset.pid); const fx = pn.sfx[+t.dataset.k]; fx.red = !fx.red; save(p); refreshCard(pn); };
+  ACT.cropreset = t => { const pn = findPn(t.dataset.pid); snap(p, 'reset framing'); delete pn.crop; save(p); refreshCard(pn); };
   ACT.delbub = t => { snap(p, 'delete bubble'); const pn = findPn(t.dataset.pid); pn.bubbles.splice(+t.dataset.k, 1); save(p); refreshCard(pn); };
   ACT.rmimg = t => { const pn = findPn(t.dataset.pid); snap(p, 'remove art'); setPanelArt(pn, null); save(p); refreshCard(pn); };
   ACT.hist = t => { const pn = findPn(t.dataset.pid); const h = pn.hist[+t.dataset.k]; if (!h) return;
@@ -1055,10 +1109,10 @@ VIEWS.page = async ({ id, ci, pi }, tok) => {
   ACT.drawpage = async t => {
     const todo = pg.panels.filter(x => x.desc.trim() || x.chars.length);
     if (!todo.length) return toast('Describe at least one panel first, or tap “Write this page with AI”.', 4000);
-    t.disabled = true; t.innerHTML = '<span class="spin"></span> Drawing…';
-    for (const pn of todo) { if (!live(tok)) return; await drawPanel(p, pg, pn, () => refreshCard(pn)); }
-    if (live(tok)) { t.disabled = false; t.innerHTML = ICON.brush + ' Draw all panels'; toast('Page drawn'); }
+    const n = todo.filter(pn => enqueue(p, pg, pn)).length; todo.forEach(refreshCard);
+    toast(n ? `${plural(n, 'panel')} queued - they draw in the background` : 'Those panels are already being drawn');
   };
+  VIEW_HOOK = (pn, page) => { if (page === pg) refreshCard(pn); };
   ACT.savepg = async () => { const cv = document.createElement('canvas'); await renderPage(cv, p, pg, 1.5, false); download(await canvasBlob(cv), `${fname(p.title)}-ch${ci + 1}-p${String(pi + 1).padStart(2, '0')}.png`); toast('Page saved to Downloads'); };
   ACT.write = async t => {
     if (pg.panels.some(x => x.desc.trim() || x.bubbles.length) && !confirm('Replace this page\'s panel descriptions and bubbles with AI-written ones? (Art stays.)')) return;
