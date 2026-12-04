@@ -1,0 +1,30 @@
+# Panel Forge - notes for Claude
+
+AI manga maker. Phone app (GitHub Pages, `index.html` + `app.js` + `sw.js`) plus an optional laptop server (`server.py`)
+that serves the same app over Wi-Fi and connects it to Stable Diffusion (A1111/Forge `--api`) and Ollama on the laptop.
+
+## Owner's preferences
+- Push every change straight to `main` (GitHub Pages serves `main`; the owner's phone app updates from it).
+- When changing `app.js`/`index.html`, bump the cache version in `sw.js` (`panel-forge-vN`) and `app.js?v=N` in `index.html`.
+- Owner is not technical: give short, plain, step-by-step instructions with exact clicks.
+- Adult mode exists for adult manga. Hard rules: adults only (no minors, teens, school settings, childlike bodies),
+  no sexual content of real people, and no recreating existing copyrighted characters - original characters only.
+  Never weaken the Adult mode safeguards (`MINOR_RX`, `ADULT_POS`, `ADULT_NEG`, `adultCheck` in `app.js`).
+
+## Owner's laptop
+- Windows laptop with **Intel UHD integrated graphics only** (no NVIDIA): Stable Diffusion runs on the CPU and is slow
+  (minutes per image). Cloud GPU rental (RunPod/Vast.ai) was suggested as the faster option; not built yet
+  (would need a setting for a remote Stable Diffusion address).
+- Panel Forge lives in a `Panel Forge` folder on the Desktop (extracted from the GitHub ZIP).
+- `Install AI (Windows).bat` installs Git, Python 3.10, Ollama (model `dolphin-phi`) and AUTOMATIC1111 WebUI in CPU mode
+  into `Panel Forge\stable-diffusion` with a starter SD 1.5 model. Not yet confirmed working on the real laptop.
+- `Start Panel Forge.bat` starts Stable Diffusion + Ollama (if installed) and `server.py` (port 8800).
+- Next steps planned: confirm the install works, help add better anime/adult-capable SD models and an IP-Adapter
+  model for character reference (ControlNet), then make a test character and page.
+
+## Main features (all in `app.js`)
+Character creator (name + one description, full-body portrait, expression sheet), chapters/pages/panels,
+"Make whole chapter with AI" (plan -> pages, then review, then "Draw all empty panels" queue), strict story prompts,
+head-count/"others"/outfits/places in image prompts, character reference via ControlNet IP-Adapter (laptop),
+movable bubbles + sound effects, crop/zoom, try 3 versions, fix a spot (inpaint, laptop), art history, undo,
+story memory, export PDF/CBZ, share chapter as one HTML file, backups, Pollinations (online) with user API key in Settings.
