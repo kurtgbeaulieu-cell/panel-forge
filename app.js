@@ -1305,8 +1305,8 @@ VIEWS.settings = async () => {
     if (e.target.checked && !confirm('Turn on Adult mode?\n\nOnly for adults (18+). All characters must be adults - anything involving minors is blocked.')) { e.target.checked = false; return; }
     S.adult = e.target.checked; saveSettings(); toast(S.adult ? 'Adult mode on' : 'Adult mode off');
   };
-  ACT.eng = t => { S.engine = t.dataset.v; saveSettings(); $$('[data-act=eng]').forEach(x => x.setAttribute('aria-pressed', x.dataset.v === S.engine)); };
-  ACT.txt = t => { S.textEngine = t.dataset.v; saveSettings(); $$('[data-act=txt]').forEach(x => x.setAttribute('aria-pressed', x.dataset.v === S.textEngine)); };
+  ACT.eng = t => { S.engine = t.dataset.v; S.engineSet = true; saveSettings(); $$('[data-act=eng]').forEach(x => x.setAttribute('aria-pressed', x.dataset.v === S.engine)); };
+  ACT.txt = t => { S.textEngine = t.dataset.v; S.textSet = true; saveSettings(); $$('[data-act=txt]').forEach(x => x.setAttribute('aria-pressed', x.dataset.v === S.textEngine)); };
   if ($('#s-cref')) $('#s-cref').onchange = e => { S.charRef = e.target.checked; saveSettings(); };
   ACT.cnfind = async () => {
     try {
@@ -1463,6 +1463,23 @@ async function restoreBackup(file) {
   } catch (e) { toast('Restore failed: ' + e.message, 4500); }
 }
 
+/* Laptop mode: switch to the laptop's own AI as soon as it is running (unless the user picked something else). */
+async function autoLaptopAI() {
+  try {
+    const j = await (await fetch('/status', { cache: 'no-store' })).json();
+    let changed = false;
+    if (j.sd && !S.engineSet && S.engine !== 'sd') { S.engine = 'sd'; changed = true; }
+    if (j.ollama) {
+      const tags = await (await fetch('/ollama/api/tags')).json().catch(() => ({}));
+      const names = (tags.models || []).map(m => m.name);
+      if (names.length && !names.some(n => n === S.ollamaModel || n === S.ollamaModel + ':latest')) { S.ollamaModel = names[0].replace(/:latest$/, ''); changed = true; }
+      if (names.length && !S.textSet && S.textEngine !== 'ollama') { S.textEngine = 'ollama'; changed = true; }
+    }
+    if (changed) { saveSettings(); toast('Using the AI on this laptop' + (S.engine === 'sd' ? ' for art' : '') + (S.textEngine === 'ollama' ? (S.engine === 'sd' ? ' and story' : ' for the story') : '')); }
+    if (!j.sd && !S.engineSet) setTimeout(autoLaptopAI, 30000); // Stable Diffusion takes a while to start
+  } catch (e) {}
+}
+
 /* ============ start ============ */
 (async () => {
   try {
@@ -1471,6 +1488,7 @@ async function restoreBackup(file) {
     SERVER = r.ok && (await r.json()).server === true;
   } catch (e) { SERVER = false; }
   if (!SERVER) { if (S.engine === 'sd') S.engine = 'pollinations'; if (S.textEngine === 'ollama') S.textEngine = 'pollinations'; }
+  else autoLaptopAI();
   if ('serviceWorker' in navigator && window.isSecureContext && !SERVER) navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(r => r.update()).catch(() => {});
   try { (await DB.allProjects()).forEach(p => PROJ.set(p.id, p)); } catch (e) {}
   try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (e) {}
