@@ -17,7 +17,11 @@ that serves the same app over Wi-Fi and connects it to Stable Diffusion (A1111/F
   (would need a setting for a remote Stable Diffusion address).
 - Panel Forge lives in a `Panel Forge` folder on the Desktop (extracted from the GitHub ZIP).
 - `Install AI (Windows).bat` installs Git, Python 3.10, Ollama (model `dolphin-phi`) and AUTOMATIC1111 WebUI in CPU mode
-  into `Panel Forge\stable-diffusion` with a starter SD 1.5 model. Confirmed working on the real laptop (2026-12-04).
+  into `%USERPROFILE%\Panel Forge AI\stable-diffusion` with a starter SD 1.5 model. Confirmed working on the real
+  laptop (2026-12-04).
+- The Desktop is inside OneDrive, so Stable Diffusion is kept OUTSIDE it (`%USERPROFILE%\Panel Forge AI`): OneDrive
+  locked its files while syncing the 6 GB folder ("Access is denied" / "Couldn't launch python"). The app itself
+  stays in `Desktop\Panel Forge`.
 - Laptop quirks the installer now handles: winget's `msstore` source fails (cert error) so all installs use
   `--source winget`; AVG Antivirus scans HTTPS, so Python needs `windows-certs.pem` (exported from the Windows cert
   store, set via `PIP_CERT`/`SSL_CERT_FILE`/`REQUESTS_CA_BUNDLE` in `webui-user.bat`); the Stability-AI/stablediffusion
