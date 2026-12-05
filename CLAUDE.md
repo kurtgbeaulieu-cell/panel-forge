@@ -28,7 +28,11 @@ that serves the same app over Wi-Fi and connects it to Stable Diffusion (A1111/F
   repo is gone from GitHub, so `STABLE_DIFFUSION_REPO` points at the w-e-w mirror.
 - Speed on this laptop (8 GB RAM, CPU only): about 33 s per step, so a 20-step 512px picture takes about 11 minutes.
   `server.py` waits up to 60 minutes per request for that reason.
-- `Start Panel Forge.bat` starts Stable Diffusion + Ollama (if installed) and `server.py` (port 8800).
+- `Start Panel Forge.bat` starts Ollama (if installed) and `server.py` (port 8800). It does NOT start Stable Diffusion
+  (owner's choice, 2026-12-04): the owner draws with Pollinations, and SD uses most of the 8 GB RAM.
+- Open problem: laptop SD drawing through `server.py` fails. Python-to-Python localhost responses of ~700 KB get
+  reset (WinError 10054) about 19 s into sending, even with no wait; PowerShell calling SD directly works.
+  Suspected AVG Web Shield, not confirmed.
 - Next steps planned: confirm the install works, help add better anime/adult-capable SD models and an IP-Adapter
   model for character reference (ControlNet), then make a test character and page.
 
