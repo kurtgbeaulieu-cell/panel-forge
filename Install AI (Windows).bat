@@ -13,13 +13,13 @@ where winget >nul 2>nul
 if errorlevel 1 goto nowinget
 
 echo [1/5] Installing Git...
-winget install -e --id Git.Git --silent --accept-package-agreements --accept-source-agreements
+winget install -e --source winget --id Git.Git --silent --accept-package-agreements --accept-source-agreements
 echo.
 echo [2/5] Installing Python 3.10 (needed by Stable Diffusion)...
-winget install -e --id Python.Python.3.10 --scope user --silent --accept-package-agreements --accept-source-agreements
+winget install -e --source winget --id Python.Python.3.10 --scope user --silent --accept-package-agreements --accept-source-agreements
 echo.
 echo [3/5] Installing Ollama (story AI)...
-winget install -e --id Ollama.Ollama --silent --accept-package-agreements --accept-source-agreements
+winget install -e --source winget --id Ollama.Ollama --silent --accept-package-agreements --accept-source-agreements
 echo.
 
 set "GIT=%ProgramFiles%\Git\cmd\git.exe"
@@ -33,9 +33,17 @@ if exist "stable-diffusion\webui.bat" goto haveSD
 "%GIT%" clone --depth 1 https://github.com/AUTOMATIC1111/stable-diffusion-webui.git stable-diffusion
 if errorlevel 1 goto failSD
 :haveSD
+rem Let Python trust the same certificates as Windows (needed when antivirus like AVG scans secure web traffic).
+set "CERTS=%~dp0stable-diffusion\windows-certs.pem"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$o=foreach($c in (Get-ChildItem Cert:\LocalMachine\Root,Cert:\CurrentUser\Root)){'-----BEGIN CERTIFICATE-----';[Convert]::ToBase64String($c.RawData,'InsertLineBreaks');'-----END CERTIFICATE-----'}; Set-Content -Encoding ascii -Path $env:CERTS -Value $o"
 rem Settings for a computer without an NVIDIA card (runs on the processor).
 (
 echo @echo off
+echo set PIP_CERT=%CERTS%
+echo set SSL_CERT_FILE=%CERTS%
+echo set REQUESTS_CA_BUNDLE=%CERTS%
+echo rem The original Stability-AI repo was removed from GitHub; use the WebUI maintainer's mirror.
+echo set STABLE_DIFFUSION_REPO=https://github.com/w-e-w/stablediffusion.git
 echo set PYTHON=%PY310%
 echo set GIT=
 echo set VENV_DIR=

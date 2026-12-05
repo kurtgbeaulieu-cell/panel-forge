@@ -74,10 +74,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def target(self):
         p = self.path
+        # CPU-only laptops can take 10+ minutes per picture, so wait up to an hour.
         if p.startswith('/sd/'):
-            return ARGS.sd.rstrip('/') + p[3:], 600
+            return ARGS.sd.rstrip('/') + p[3:], 3600
         if p.startswith('/ollama/'):
-            return ARGS.ollama.rstrip('/') + p[7:], 600
+            return ARGS.ollama.rstrip('/') + p[7:], 3600
         for pre, base in POLL.items():
             if p.startswith(pre):
                 return base + p[len(pre):], 180
